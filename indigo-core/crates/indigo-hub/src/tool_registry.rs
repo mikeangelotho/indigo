@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use indigo_common::{HttpConfig, NativeConfig, ToolConfig, ToolContext, ToolDefinition, ToolFormat, ToolType};
+use indigo_common::{
+    HttpConfig, NativeConfig, ToolConfig, ToolContext, ToolDefinition, ToolFormat, ToolType,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolRegistry {
@@ -13,12 +15,18 @@ pub struct ToolRegistry {
 
 impl ToolRegistry {
     pub fn new() -> Self {
+        Self::with_builtins(true)
+    }
+
+    pub fn with_builtins(enabled: bool) -> Self {
         let mut registry = Self {
             tools: HashMap::new(),
         };
 
         // Initialize with built-in tools
-        registry.register_builtin_tools();
+        if enabled {
+            registry.register_builtin_tools();
+        }
         registry
     }
 
@@ -32,7 +40,8 @@ impl ToolRegistry {
             .or_else(|| {
                 // Check global config for default format
                 if let Ok(config_content) = std::fs::read_to_string("/etc/indigo/config.toml") {
-                    config_content.lines()
+                    config_content
+                        .lines()
                         .find(|line| line.trim().starts_with("default_tool_format"))
                         .and_then(|line| line.split_once('=').map(|(_, format)| format.trim()))
                         .and_then(|format_str| format_str.parse().ok())
@@ -230,7 +239,7 @@ impl ToolRegistry {
             updated_at: now.clone(),
             format: None,
         };
-        
+
         run_shell_cli.format = Some(opencode_format.clone());
 
         // web_search tool

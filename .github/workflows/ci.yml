@@ -1,0 +1,56 @@
+name: Validate Indigo
+on: [push, pull_request]
+jobs:
+  backend:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: indigo-core
+      - run: cargo fmt --manifest-path indigo-core/Cargo.toml --all --check
+      - run: cargo test --manifest-path indigo-core/Cargo.toml --workspace --no-default-features --locked
+      - run: cargo clippy --manifest-path indigo-core/Cargo.toml --workspace --no-default-features --locked
+      - run: cargo build --manifest-path indigo-core/Cargo.toml --no-default-features --locked
+      - run: node scripts/integration-smoke.mjs
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: indigo-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: indigo-ui/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+  embedded-cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: indigo-core
+          key: embedded-cpu
+      - run: cargo test --manifest-path indigo-core/Cargo.toml -p indigo-node --locked

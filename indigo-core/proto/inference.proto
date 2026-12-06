@@ -34,6 +34,9 @@ message NodeRegistration {
   string address = 2;
   uint32 port = 3;
   string model_name = 4;
+  uint32 protocol_version = 5;
+  string backend = 6;
+  string runtime_version = 7;
 }
 
 message RegistrationResponse {
@@ -49,6 +52,8 @@ message InferenceRequest {
   repeated string stop = 5;
   string model_name = 6;
   repeated ToolDefinition tools = 7;
+  // Lossless OpenAI chat payload for server backends; embedded nodes validate capabilities.
+  string chat_request_json = 8;
 }
 
 message InferenceResponse {
@@ -62,6 +67,10 @@ message InferenceResponse {
   Status status = 2;
   string error_message = 3;
   ToolCall tool_call = 4;
+  // Native OpenAI completion/chunk, including tools, reasoning and usage.
+  string chat_response_json = 5;
+  // Embedded backends distinguish stop/EOG from token or context exhaustion.
+  string finish_reason = 6;
 }
 
 message ToolCall {

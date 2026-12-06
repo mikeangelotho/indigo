@@ -1,100 +1,121 @@
-import { createResource, createEffect, onCleanup, onMount, Show } from "solid-js";
-import { createStore, reconcile } from "solid-js/store";
-import { Server, RefreshCw, TriangleAlert } from "lucide-solid";
+import {
+  createSignal,
+  onCleanup,
+  onMount,
+  Show,
+} from "solid-js";
+import { A } from "@solidjs/router";
+import { ArrowUpRight, RefreshCw, TriangleAlert } from "lucide-solid";
 import { settingsStore } from "~/lib/settingsStore";
+import { errorMessage, hubRequest } from "~/lib/api";
 import type { NodeInfo, ModelInfo } from "~/lib/types";
 import NodeGrid from "~/components/Nodes/NodeGrid";
 import SpawnNode from "~/components/Nodes/SpawnNode";
-
-const fetchNodes = async (hubUrl: string) => {
-  const res = await fetch(`${hubUrl}/nodes`);
-  return (await res.json()) as NodeInfo[];
-};
-
-const fetchModels = async (hubUrl: string) => {
-  const res = await fetch(`${hubUrl}/models`);
-  return (await res.json()) as ModelInfo[];
-};
+import { useHubResource } from "~/lib/hubResource";
 
 export default function NodesDashboard() {
-  const [nodeStore, setNodeStore] = createStore<{ data: NodeInfo[] }>({
-    data: [],
-  });
-
-  const [nodes, { refetch: refetchNodes }] = createResource(
-    () => settingsStore.activeHub,
-    fetchNodes
+  const [nodes, { refetch: refreshNodes }] = useHubResource(
+    (hub, signal) => hubRequest<NodeInfo[]>("/nodes", { signal }, hub),
   );
-
-  createEffect(() => {
-    const data = nodes();
-    if (data) {
-      setNodeStore("data", reconcile(data));
-    }
-  });
-
-  const [models] = createResource(() => settingsStore.activeHub, fetchModels);
-
-  onMount(() => {
-    const interval = setInterval(() => {
-      if (!document.hidden) refetchNodes();
-    }, 3000);
-
-    onCleanup(() => clearInterval(interval));
-  });
-
-  const activeHostModels = () => {
-    const localNodes = nodeStore.data.filter((n) => n.is_local && n.model_name);
-    return [...new Set(localNodes.map((n) => n.model_name))];
+  const [models, { refetch: refreshModels }] = useHubResource(
+    (hub, signal) => hubRequest<ModelInfo[]>("/models", { signal }, hub),
+  );
+  const [filter, setFilter] = createSignal("all");
+  const refresh = () => {
+    void refreshNodes();
+    void refreshModels();
   };
-
+  onMount(() => {
+    const timer = setInterval(() => {
+      if (!document.hidden && !nodes.loading) void refreshNodes();
+    }, 5000);
+    onCleanup(() => clearInterval(timer));
+  });
   return (
-    <main class="max-w-7xl mx-auto p-6 space-y-6">
-      <div class="flex flex-col md:flex-row justify-between items-start md:items-end gap-4 border-b border-ng pb-4">
+    <main class="page">
+      <header class="page-header">
         <div>
-          <h1 class="text-2xl font-bold tracking-tight text-white font-data flex items-center gap-3">
-            <Server class="text-cyan-ng" size={22} /> Compute Grid
-          </h1>
-          <p class="text-ng-secondary text-sm mt-1">
-            Manage distributed inference workers and GPU sharding.
+          <span class="eyebrow">Workspace / Compute</span>
+          <h1 style="margin-top: 9px">Compute nodes</h1>
+          <p>
+            Launch workers on the selected hub and manage inference across your
+            network.
           </p>
         </div>
-
-        <button
-          onClick={() => refetchNodes()}
-          class="btn-secondary flex items-center gap-2 group"
-        >
-          <RefreshCw
-            size={14}
-            class={`text-ng-secondary group-hover:text-cyan-ng ${
-              nodes.loading ? "animate-spin" : ""
-            }`}
-          />
-          <span class="text-xs font-bold uppercase tracking-wider font-data">{nodes.loading ? "Syncing" : "Refresh"}</span>
-        </button>
-      </div>
-
+        <div class="header-actions">
+          <A class="btn-secondary" href="/connect">
+            Remote setup <ArrowUpRight size={14} />
+          </A>
+          <button
+            class="btn-secondary"
+            disabled={nodes.loading}
+            onClick={refresh}
+          >
+            <RefreshCw size={14} />
+            Refresh
+          </button>
+        </div>
+      </header>
       <Show when={nodes.error}>
-        <div class="ng-card border-offline/20 p-4 flex items-center gap-3">
-          <TriangleAlert size={18} class="text-offline" />
-          <p class="text-sm text-offline">
-            Failed to connect to Hub at <span class="font-data text-xs px-1.5 py-0.5 bg-offline/10" style="clip-path: var(--ng-clip-badge)">{settingsStore.activeHub}</span>. Is the backend running?
+        <div class="notice error" role="alert">
+          <TriangleAlert size={17} />
+          <p>
+            Could not load workers from {settingsStore.activeHub}.{" "}
+            {errorMessage(nodes.error)}
           </p>
+          <button class="btn-secondary" onClick={refresh}>
+            Retry
+          </button>
         </div>
       </Show>
-
-      <div class="grid grid-cols-1 xl:grid-cols-3 gap-6 items-start">
-        <div class="xl:col-span-1">
-          <SpawnNode
-            activeHostModels={activeHostModels}
-            models={models}
-            refetchNodes={refetchNodes}
+      <div class="compute-layout">
+        <section>
+          <div class="section-heading">
+            <h2>
+              Registered workers{" "}
+              <span class="help-text">({nodes()?.length || 0})</span>
+            </h2>
+            <select
+              class="input-field"
+              style="width: 145px; font-size: 12px"
+              aria-label="Filter nodes"
+              value={filter()}
+              onChange={(e) => setFilter(e.currentTarget.value)}
+            >
+              <option value="all">All workers</option>
+              <option value="Online">Online</option>
+              <option value="Starting">Starting</option>
+              <option value="Failed">Failed / offline</option>
+            </select>
+          </div>
+          <NodeGrid
+            nodes={(nodes() || []).filter(
+              (n) =>
+                filter() === "all" ||
+                (filter() === "Failed"
+                  ? !["Online", "Starting"].includes(n.status)
+                  : n.status === filter()),
+            )}
+            loading={nodes.loading}
+            error={!!nodes.error}
+            onChanged={refresh}
+            filtered={filter() !== "all"}
           />
-        </div>
-
-        <div class="xl:col-span-2 space-y-3">
-          <NodeGrid nodes={nodeStore.data} loading={nodes.loading} />
-        </div>
+          <div class="notice" style="margin-top: 20px; margin-bottom: 0">
+            <TriangleAlert size={16} />
+            <p>
+              Multiple workers distribute complete requests. To share one model
+              across network GPUs, use the llama-server runtime with RPC peers.
+            </p>
+          </div>
+        </section>
+        <SpawnNode
+          models={() => models() || []}
+          modelsLoading={models.loading}
+          modelsError={models.error ? errorMessage(models.error) : undefined}
+          nodes={() => nodes() || []}
+          onSpawned={refresh}
+        />
       </div>
     </main>
   );

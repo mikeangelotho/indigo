@@ -31,3 +31,9 @@ Thumbs.db
 /indigo-core/crates/*/models/*
 
 /logs/*
+/models/
+/agents.json
+/indigo-core/agents.json
+/indigo-core/models/
+/indigo-core/target-native/
+*.log

@@ -1,326 +1,261 @@
-import { createResource, For, Show } from "solid-js";
+import { For, Show, onMount, onCleanup } from "solid-js";
 import { A } from "@solidjs/router";
 import {
-  Zap,
-  Cpu,
-  Users,
-  Activity,
-  ShieldCheck,
+  ArrowRight,
   ArrowUpRight,
+  Box,
+  Cpu,
   Layers,
-  Globe,
-  PlusCircle,
   Network,
+  Plus,
+  RefreshCw,
+  Server,
+  TriangleAlert,
 } from "lucide-solid";
-import { authState } from "~/lib/authStore";
 import { settingsStore } from "~/lib/settingsStore";
-
-const fetchStats = async (hubUrl: string) => {
-  try {
-    const [agentsRes, nodesRes] = await Promise.all([
-      fetch(`${hubUrl}/agents`),
-      fetch(`${hubUrl}/nodes`),
-    ]);
-    if (!agentsRes.ok || !nodesRes.ok) throw new Error("Failed to fetch stats");
-
-    const agents = await agentsRes.json();
-    const nodes = await nodesRes.json();
-    return {
-      agentCount: agents.length,
-      nodeCount: nodes.length,
-      activeNodes: nodes.filter((n: any) => n.status === "Online").length,
-      totalMemory: nodes.length * 16,
-      uptime: "99.98%",
-    };
-  } catch (e) {
-    console.error("Failed to fetch stats", e);
-    return null;
-  }
-};
+import { errorMessage, hubRequest } from "~/lib/api";
+import type { NodeInfo, ModelInfo } from "~/lib/types";
+import CopyButton from "~/components/CopyButton";
+import { useHubResource } from "~/lib/hubResource";
 
 export default function Home() {
-  const [stats] = createResource(() => settingsStore.activeHub, fetchStats);
-
+  const [data, { refetch }] = useHubResource(
+    async (hub, signal) => {
+      const [nodes, models] = await Promise.all([
+        hubRequest<NodeInfo[]>("/nodes", { signal }, hub),
+        hubRequest<ModelInfo[]>("/models", { signal }, hub),
+      ]);
+      return { nodes, models };
+    },
+  );
+  onMount(() => {
+    const timer = setInterval(() => {
+      if (!document.hidden && !data.loading) void refetch();
+    }, 10000);
+    onCleanup(() => clearInterval(timer));
+  });
+  const online = () => data()?.nodes.filter((n) => n.status === "Online") || [];
+  const modelCount = () => new Set(online().map((n) => n.model_name)).size;
+  const pending = () =>
+    data()?.nodes.filter((n) => n.status === "Starting").length || 0;
   return (
-    <main class="max-w-7xl mx-auto p-6 space-y-8">
-      {/* Welcome Header — PULSE hero style */}
-      <header class="relative overflow-hidden border border-ng p-8 md:p-12" style="clip-path: var(--ng-clip-card)">
-        {/* Corner accent */}
-        <div class="absolute top-0 right-0 w-24 h-0.5 bg-linear-to-l from-cyan-ng to-transparent"></div>
-        <div class="absolute top-0 right-0 w-0.5 h-24 bg-linear-to-b from-cyan-ng to-transparent"></div>
-        {/* Gradient wash */}
-        <div class="absolute inset-0" style="background: var(--ng-gradient-hero)"></div>
-        {/* Ambient glow */}
-        <div class="absolute -right-20 -top-20 w-80 h-80 rounded-full blur-[100px]" style="background: var(--ng-cyan-glow)"></div>
-        <div class="absolute -left-20 -bottom-20 w-60 h-60 rounded-full blur-[80px]" style="background: var(--ng-magenta-glow)"></div>
-
-        <div class="relative z-10 flex flex-col md:flex-row justify-between items-start md:items-center gap-6">
-          <div>
-            <div class="flex items-center gap-2 font-data text-[10px] uppercase tracking-[0.2em] mb-3 text-cyan-ng">
-              <ShieldCheck size={12} />
-              Secure Environment Verified
-            </div>
-            <h1 class="text-3xl md:text-4xl font-bold tracking-tight text-white mb-3 font-data">
-              Welcome back,{" "}
-              <span class="text-transparent bg-clip-text bg-linear-to-r from-cyan-ng to-magenta-ng">
-                {authState.user?.name}
-              </span>
-            </h1>
-            <p class="text-ng-secondary text-base max-w-xl leading-relaxed">
-              Your decentralized compute grid is operational. Currently sharding
-              inference across{" "}
-              <span class="text-white font-semibold">
-                {stats()?.activeNodes || 0} active nodes
-              </span>
-              .
-            </p>
-          </div>
-          <div class="flex gap-3">
-            <A
-              href="/agents"
-              class="btn-primary flex items-center gap-2"
-            >
-              <PlusCircle size={16} />
-              Deploy Agent
-            </A>
-          </div>
+    <main class="page">
+      <header class="page-header">
+        <div>
+          <span class="eyebrow">Workspace / Overview</span>
+          <h1 style="margin-top: 9px">Your inference, connected.</h1>
+          <p>
+            Manage the hardware behind your models and bring inference to the
+            tools you use.
+          </p>
+        </div>
+        <div class="header-actions">
+          <button
+            class="btn-secondary"
+            disabled={data.loading}
+            onClick={() => refetch()}
+          >
+            <RefreshCw size={14} />
+            Refresh
+          </button>
+          <A href="/nodes" class="btn-primary">
+            <Plus size={16} />
+            Launch a node
+          </A>
         </div>
       </header>
-
-      {/* Stats Grid — PULSE watcher card style */}
-      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard
-          title="Active Agents"
-          value={stats()?.agentCount || 0}
-          icon={<Users class="text-cyan-ng" />}
-          trend="+2 this week"
-        />
-        <StatCard
-          title="Compute Nodes"
-          value={`${stats()?.activeNodes || 0}/${stats()?.nodeCount || 0}`}
-          icon={<Cpu class="text-magenta-ng" />}
-          trend="100% Health"
-        />
-        <StatCard
-          title="System Uptime"
-          value={stats()?.uptime || "0%"}
-          icon={<Activity class="text-online" />}
-          trend="Stable"
-        />
-        <StatCard
-          title="Network Load"
-          value="12.4%"
-          icon={<Globe class="text-purple-400" />}
-          trend="Low Latency"
-        />
+      <Show when={data.error}>
+        <div class="notice error" role="alert">
+          <TriangleAlert size={17} />
+          <p>
+            Could not reach {settingsStore.activeHub}.{" "}
+            {errorMessage(data.error)}
+          </p>
+          <button class="btn-secondary" onClick={() => refetch()}>
+            Retry
+          </button>
+        </div>
+      </Show>
+      <div class="stats-grid">
+        <div class="panel stat-card">
+          <div class="stat-label">
+            <Cpu size={16} />
+            Online workers
+          </div>
+          <div class="stat-value">
+            {data.loading && !data() ? "—" : data.error ? "—" : online().length}
+          </div>
+          <div class="stat-caption">
+            {pending() ? `${pending()} starting · ` : ""}
+            {data()?.nodes.length || 0} registered on this hub
+          </div>
+        </div>
+        <div class="panel stat-card">
+          <div class="stat-label">
+            <Layers size={16} />
+            Models serving
+          </div>
+          <div class="stat-value">
+            {data.error || (data.loading && !data()) ? "—" : modelCount()}
+          </div>
+          <div class="stat-caption">Distinct models on online workers</div>
+        </div>
+        <div class="panel stat-card">
+          <div class="stat-label">
+            <Box size={16} />
+            Local model files
+          </div>
+          <div class="stat-value">
+            {data.error || (data.loading && !data())
+              ? "—"
+              : data()?.models.filter(
+                  (m) => m.source !== "node" && !m.is_projector,
+                ).length || 0}
+          </div>
+          <div class="stat-caption">GGUF files available to launch</div>
+        </div>
       </div>
-
-      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        {/* Quick Actions & Navigation */}
-        <div class="lg:col-span-2 space-y-6">
-          <div class="ng-section-header">
-            <Zap size={14} />
-            Strategic Operations
+      <section class="hero">
+        <div>
+          <span class="eyebrow">Built for your next workflow</span>
+          <h2>Local inference for your workflow.</h2>
+          <p>
+            Run workers on each device, route requests through one hub, and
+            connect your preferred chat app or agent harness using the OpenAI
+            compatible endpoint.
+          </p>
+          <A href="/connect" class="btn-secondary" style="margin-top: 19px">
+            Connect a client <ArrowUpRight size={15} />
+          </A>
+        </div>
+        <div class="hero-visual" aria-hidden="true">
+          <div class="topology-node">
+            <Network size={28} />
           </div>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <ActionCard
-              href="/agents"
-              title="Agent Swarm"
-              desc="Manage specialized personas and fine-tune system directives for autonomous tasks."
-              icon={<Users size={20} />}
-              accent="cyan"
-            />
-            <ActionCard
-              href="/nodes"
-              title="Compute Grid"
-              desc="Monitor real-time node performance, sharding metrics, and GPU utilization."
-              icon={<Network size={20} />}
-              accent="magenta"
-            />
-          </div>
-
-          {/* Network Visualization */}
-          <div class="ng-card p-6 corner-accent">
-            <div class="flex justify-between items-start mb-6">
-              <div>
-                <h3 class="text-sm font-bold text-white font-data tracking-wider">Grid Topology</h3>
-                <p class="text-xs text-ng-muted mt-1">
-                  Geographic distribution of active inference workers.
-                </p>
-              </div>
-              <ArrowUpRight class="text-ng-muted group-hover:text-cyan-ng transition-colors" size={18} />
+          <span class="topology-line" />
+          <div class="topology-peers">
+            <div class="topology-node">
+              <Cpu size={20} />
             </div>
-            <div class="aspect-video bg-ng-bg-deep/80 border border-ng flex flex-col items-center justify-center space-y-3" style="clip-path: var(--ng-clip-card-sm)">
-              <div class="relative">
-                <Globe size={40} class="text-ng-border animate-pulse" />
-                <div class="absolute top-0 right-0 w-2 h-2 bg-cyan-ng animate-ping" style="clip-path: var(--ng-clip-badge)"></div>
-              </div>
-              <span class="text-[10px] font-mono text-ng-muted uppercase tracking-widest font-data">
-                Awaiting Spatial Data
-              </span>
+            <div class="topology-node">
+              <Server size={20} />
+            </div>
+            <div class="topology-node">
+              <Cpu size={20} />
             </div>
           </div>
         </div>
-
-        {/* Sidebar: System Logs & Org Info */}
-        <div class="space-y-6">
-          <div class="ng-section-header">
-            <Layers size={14} />
-            Live Telemetry
+      </section>
+      <div class="overview-grid">
+        <section class="panel panel-pad">
+          <div class="section-heading">
+            <h2>Compute workers</h2>
+            <A href="/nodes">
+              Manage nodes <ArrowRight size={14} />
+            </A>
           </div>
-          <div class="ng-card overflow-hidden">
-            <div class="p-3 bg-ng-bg-deep/50 border-b border-ng flex items-center justify-between">
-              <span class="text-[10px] font-data text-ng-muted uppercase tracking-widest">
-                Event Log
+          <Show when={data.loading && !data()}>
+            <div class="empty-state" role="status">
+              <span class="spinner" />
+              Loading workers…
+            </div>
+          </Show>
+          <Show when={data() && !data.error && data()!.nodes.length === 0}>
+            <div class="empty-state">
+              <span class="empty-icon">
+                <Cpu size={24} />
               </span>
-              <span class="flex items-center gap-1.5 text-[9px] font-bold text-online font-data uppercase tracking-wider px-2 py-0.5 border border-green-500/20" style="clip-path: var(--ng-clip-badge)">
-                <div class="w-1 h-1 bg-online rounded-full"></div>
-                Streaming
-              </span>
+              <h3>Ready when your hardware is.</h3>
+              <p>
+                Launch a model on this hub or connect a worker from another
+                device to start serving inference.
+              </p>
+              <A href="/nodes" class="btn-primary">
+                <Plus size={15} />
+                Launch your first node
+              </A>
             </div>
-            <div class="p-4 space-y-4">
-              <LogEntry
-                time="2m ago"
-                msg="Agent 'Code Master' initialized"
-                status="success"
-              />
-              <LogEntry
-                time="15m ago"
-                msg="Local Node 50052 joined grid"
-                status="info"
-              />
-              <LogEntry
-                time="42m ago"
-                msg="Automatic backup complete"
-                status="success"
-              />
-              <LogEntry
-                time="1h ago"
-                msg="Inference burst detected (120 tps)"
-                status="warning"
-              />
-
-              <Show when={!stats()}>
-                <div class="py-8 text-center text-ng-muted text-xs font-data italic">
-                  Initializing telemetry stream...
+          </Show>
+          <For each={data()?.nodes.slice(0, 5)}>
+            {(node) => (
+              <div class="node-summary">
+                <div>
+                  <strong>{node.id}</strong>
+                  <p>{node.model_name || "Awaiting model"}</p>
+                  <p class="mono">
+                    {node.address}:{node.port}
+                  </p>
                 </div>
-              </Show>
-            </div>
-            <button class="w-full py-3 text-[10px] font-bold uppercase tracking-widest text-ng-muted hover:text-cyan-ng hover:bg-ng-bg-hover transition-all font-data border-t border-ng">
-              View Audit Trail
-            </button>
-          </div>
-
-          {/* Organization Snapshot */}
-          <div class="ng-card p-5">
-            <h3 class="text-[10px] font-data text-ng-muted uppercase tracking-widest mb-4">
-              Identity Context
-            </h3>
-            <div class="flex items-center gap-3 mb-4">
-              <div class="w-9 h-9 flex items-center justify-center text-white font-bold text-sm font-data" style="clip-path: var(--ng-clip-card-sm); background: linear-gradient(135deg, var(--ng-cyan-dim), var(--ng-magenta-dim))">
-                {authState.organization?.name.charAt(0)}
+                <span
+                  class={`status-badge ${node.status === "Online" ? "ready" : node.status === "Starting" ? "starting" : "failed"}`}
+                >
+                  {node.status}
+                </span>
               </div>
-              <div>
-                <div class="text-sm font-bold text-white font-data tracking-wider">
-                  {authState.organization?.name}
+            )}
+          </For>
+        </section>
+        <div class="stack">
+          <section class="panel panel-pad">
+            <div class="section-heading">
+              <h2>Your API endpoint</h2>
+              <Network size={17} class="text-cyan-ng" />
+            </div>
+            <div class="endpoint-value">
+              <code>{settingsStore.activeHub}/v1</code>
+              <CopyButton
+                text={`${settingsStore.activeHub}/v1`}
+                label="Copy API endpoint"
+              />
+            </div>
+            <p class="help-text" style="margin-top: 12px">
+              Select an online model and use this base URL in your client.
+            </p>
+            <A
+              class="btn-secondary"
+              style="margin-top: 17px; width: 100%"
+              href="/chat"
+            >
+              Test in playground <ArrowRight size={14} />
+            </A>
+          </section>
+          <section class="panel panel-pad">
+            <h2>Bring your devices together</h2>
+            <div class="steps">
+              <div class="step">
+                <span class="step-number">1</span>
+                <div>
+                  <h3>Launch workers where the GPUs are</h3>
+                  <p>
+                    Choose a hub to spawn on that machine, or register remote
+                    workers with a shared hub.
+                  </p>
                 </div>
-                <div class="text-[9px] text-ng-muted uppercase font-data tracking-widest">
-                  {authState.organization?.plan} PLAN
+              </div>
+              <div class="step">
+                <span class="step-number">2</span>
+                <div>
+                  <h3>Choose your distribution strategy</h3>
+                  <p>
+                    The hub distributes requests across workers. A llama-server with RPC peers
+                    can split a model across devices.
+                  </p>
+                </div>
+              </div>
+              <div class="step">
+                <span class="step-number">3</span>
+                <div>
+                  <h3>Use your existing harness</h3>
+                  <p>
+                    The client controls its tools and agent loop. Indigo
+                    supplies inference.
+                  </p>
                 </div>
               </div>
             </div>
-            <div class="space-y-2">
-              <div class="flex justify-between text-[10px] font-data">
-                <span class="text-ng-muted uppercase tracking-wider">Project Members</span>
-                <span class="text-ng-secondary">1 / 10</span>
-              </div>
-              <div class="w-full bg-ng-bg-deep h-1 overflow-hidden" style="clip-path: var(--ng-clip-card-sm)">
-                <div class="h-full w-[10%]" style="background: linear-gradient(90deg, var(--ng-cyan), var(--ng-magenta))"></div>
-              </div>
-            </div>
-          </div>
+          </section>
         </div>
       </div>
     </main>
-  );
-}
-
-function StatCard(props: {
-  title: string;
-  value: any;
-  icon: any;
-  trend: string;
-}) {
-  return (
-    <div class="ng-card p-5 group">
-      <div class="flex justify-between items-start mb-3">
-        <div class="p-2 bg-ng-bg-deep border border-ng group-hover:border-cyan-ng/30 transition-colors" style="clip-path: var(--ng-clip-card-sm)">
-          {props.icon}
-        </div>
-        <span class="text-[9px] font-data text-ng-muted uppercase tracking-tighter">
-          {props.trend}
-        </span>
-      </div>
-      <div class="text-2xl font-bold text-white mb-1 font-data">{props.value}</div>
-      <div class="text-[10px] text-ng-muted font-bold uppercase tracking-widest font-data">
-        {props.title}
-      </div>
-    </div>
-  );
-}
-
-function ActionCard(props: {
-  href: string;
-  title: string;
-  desc: string;
-  icon: any;
-  accent: "cyan" | "magenta";
-}) {
-  const accentColor = () => props.accent === "cyan" ? "var(--ng-cyan)" : "var(--ng-magenta)";
-  const accentGlow = () => props.accent === "cyan" ? "var(--ng-cyan-glow)" : "var(--ng-magenta-glow)";
-  const accentDim = () => props.accent === "cyan" ? "text-cyan-ng" : "text-magenta-ng";
-
-  return (
-    <A
-      href={props.href}
-      class="ng-card p-5 group cursor-pointer"
-    >
-      <div class="absolute -right-6 -top-6 w-20 h-20 rounded-full blur-2xl transition-all opacity-0 group-hover:opacity-100" style={`background: ${accentGlow()}`}></div>
-      <div class="flex items-center gap-3 mb-3">
-        <div class={`p-2.5 bg-ng-bg-deep border border-ng group-hover:border-cyan-ng/30 transition-colors ${accentDim()}`} style="clip-path: var(--ng-clip-card-sm)">
-          {props.icon}
-        </div>
-        <h3 class="text-base font-bold text-white group-hover:text-cyan-ng transition-colors font-data tracking-wider">
-          {props.title}
-        </h3>
-      </div>
-      <p class="text-xs text-ng-secondary leading-relaxed mb-3">{props.desc}</p>
-      <div class="flex items-center gap-2 text-[10px] font-bold text-ng-muted group-hover:text-cyan-ng transition-colors font-data uppercase tracking-widest">
-        PROCEED <ArrowUpRight size={12} />
-      </div>
-    </A>
-  );
-}
-
-function LogEntry(props: {
-  time: string;
-  msg: string;
-  status: "success" | "info" | "warning";
-}) {
-  const dotColor = () =>
-    props.status === "success"
-      ? "bg-online"
-      : props.status === "warning"
-      ? "bg-warning"
-      : "bg-cyan-ng";
-
-  return (
-    <div class="flex items-start gap-3">
-      <div class={`mt-1.5 w-1.5 h-1.5 shrink-0 ${dotColor()}`} style="clip-path: var(--ng-clip-badge)"></div>
-      <div class="flex-1">
-        <p class="text-xs text-ng-secondary leading-snug">{props.msg}</p>
-        <span class="text-[9px] text-ng-muted font-data">{props.time}</span>
-      </div>
-    </div>
   );
 }

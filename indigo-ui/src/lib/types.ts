@@ -5,80 +5,23 @@ export interface NodeInfo {
   model_name: string;
   is_local: boolean;
   status: string;
+  managed?: boolean;
+  error?: string | null;
+  last_seen?: number | null;
+  http_port?: number | null;
 }
 
 export interface ModelInfo {
   name: string;
   file: string;
+  size_bytes?: number;
+  is_projector?: boolean;
+  source?: "local" | "node";
+  node_id?: string;
 }
 
-// Tool Management Types
-export interface ToolDefinition {
+export interface OpenAIModel {
   id: string;
-  name: string;
-  description: string;
-  parameters: any;
-  type: ToolType;
-  config: ToolConfig;
-  permissions: string[];
-  nodeCompatible: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export enum ToolType {
-  Cli = 'Cli',
-  Http = 'Http',
-  Mcp = 'Mcp',
-  Native = 'Native',
-  Wasm = 'Wasm'
-}
-
-export interface ToolConfig {
-  type: 'Cli' | 'Http' | 'Mcp' | 'Wasm' | 'Native';
-  // CLI Config
-  command?: string;
-  args?: string[];
-  workingDir?: string;
-  environment?: Record<string, string>;
-  timeout?: number;
-  // HTTP Config
-  endpoint?: string;
-  method?: string;
-  headers?: Record<string, string>;
-  authType?: string;
-  authToken?: string;
-  verifySsl?: boolean;
-  // MCP Config
-  serverName?: string;
-  serverType?: string;
-  // WASM Config
-  modulePath?: string;
-  functionName?: string;
-  memoryLimit?: number;
-  // Native Config
-  nativeName?: string;
-}
-
-// Store state
-export interface ToolRegistryState {
-  tools: ToolDefinition[];
-  loading: boolean;
-  error: string | null;
-  selectedTool: ToolDefinition | null;
-  isCreating: boolean;
-  isEditing: boolean;
-  formData: {
-    name: string;
-    description: string;
-    type: ToolType;
-    command?: string;
-    endpoint?: string;
-    method?: string;
-    serverName?: string;
-    serverType?: string;
-    permissions: string[];
-    nodeCompatible: boolean;
-    parameters: string;
-  };
+  object: string;
+  owned_by: string;
 }

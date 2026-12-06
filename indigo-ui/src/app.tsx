@@ -1,33 +1,66 @@
-import { Router } from "@solidjs/router";
-import { FileRoutes } from "@solidjs/start/router";
-import { Suspense, ErrorBoundary } from "solid-js";
+import { Router, Route } from "@solidjs/router";
+import { Suspense, ErrorBoundary, lazy } from "solid-js";
 import Nav from "~/components/Nav";
-import NeuralBg from "~/components/NeuralBg";
 import "./app.css";
+
+const Home = lazy(() => import("./routes/index"));
+const Nodes = lazy(() => import("./routes/nodes/index"));
+const Models = lazy(() => import("./routes/models"));
+const Chat = lazy(() => import("./routes/chat"));
+const Connect = lazy(() => import("./routes/connect"));
+const About = lazy(() => import("./routes/about"));
+const Legacy = lazy(() => import("./routes/agents/index"));
+const NotFound = lazy(() => import("./routes/[...404]"));
 
 export default function App() {
   return (
     <Router
-      root={props => (
+      root={(props) => (
         <>
-          <NeuralBg />
           <Nav />
-          <ErrorBoundary fallback={(err) => <div class="p-8 text-center text-red-400">Something went wrong: {err.toString()}</div>}>
-            <Suspense fallback={
-              <div class="flex h-[calc(100vh-64px)] items-center justify-center">
-                <div class="flex flex-col items-center gap-4">
-                  <div class="w-10 h-10 border-2 border-cyan-ng/20 border-t-cyan-ng animate-spin" style="clip-path: var(--ng-clip-card-sm)"></div>
-                  <span class="font-data text-xs uppercase tracking-widest text-ng-muted">Initializing...</span>
-                </div>
-              </div>
-            }>
-              {props.children}
-            </Suspense>
-          </ErrorBoundary>
+          <div class="app-content" id="main-content" tabIndex={-1}>
+            <ErrorBoundary
+              fallback={(error, reset) => (
+                <main class="page">
+                  <div class="panel empty-state">
+                    <h1>This view could not load</h1>
+                    <p>
+                      {error instanceof Error ? error.message : String(error)}
+                    </p>
+                    <button class="btn-primary" onClick={reset}>
+                      Try again
+                    </button>
+                  </div>
+                </main>
+              )}
+            >
+              <Suspense
+                fallback={
+                  <main class="page">
+                    <div class="empty-state" role="status">
+                      <span class="spinner" />
+                      Loading workspace…
+                    </div>
+                  </main>
+                }
+              >
+                {props.children}
+              </Suspense>
+            </ErrorBoundary>
+          </div>
         </>
       )}
     >
-      <FileRoutes />
+      <Route path="/" component={Home} />
+      <Route path="/nodes" component={Nodes} />
+      <Route path="/models" component={Models} />
+      <Route path="/chat" component={Chat} />
+      <Route path="/connect" component={Connect} />
+      <Route path="/about" component={About} />
+      <Route path="/agents" component={Legacy} />
+      <Route path="/agents/:id" component={Legacy} />
+      <Route path="/tools" component={Legacy} />
+      <Route path="*404" component={NotFound} />
     </Router>
   );
 }

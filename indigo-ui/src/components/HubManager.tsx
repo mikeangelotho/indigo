@@ -1,92 +1,114 @@
-import { createSignal, For, Show } from "solid-js";
-import { Server, Plus, Trash2, Check, X } from "lucide-solid";
+import { createSignal, For, Show, onMount, onCleanup } from "solid-js";
+import { Check, Plus, Trash2, X } from "lucide-solid";
 import { settingsStore, settingsActions } from "~/lib/settingsStore";
+import { errorMessage } from "~/lib/api";
 
 export default function HubManager(props: { onClose: () => void }) {
-  const [newHubUrl, setNewHubUrl] = createSignal("");
+  const [url, setUrl] = createSignal("");
   const [error, setError] = createSignal("");
-
-  const handleAddHub = (e: Event) => {
-    e.preventDefault();
-    setError("");
-    let url = newHubUrl().trim();
-    if (!url) return;
-
-    if (!url.startsWith("http")) {
-        url = "http://" + url;
-    }
-
+  let panel: HTMLDivElement | undefined;
+  let input: HTMLInputElement | undefined;
+  onMount(() => {
+    input?.focus();
+    const closeOutside = (event: PointerEvent) => {
+      if (panel && !panel.parentElement?.contains(event.target as Node))
+        props.onClose();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") props.onClose();
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("keydown", escape);
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("keydown", escape);
+    });
+  });
+  const add = (event: Event) => {
+    event.preventDefault();
     try {
-        new URL(url);
-        settingsActions.addHub(url);
-        setNewHubUrl("");
+      settingsActions.addHub(url());
+      setUrl("");
+      setError("");
+      props.onClose();
     } catch (e) {
-        setError("Invalid URL format");
+      setError(errorMessage(e));
     }
   };
-
   return (
-    <div class="absolute right-0 mt-2 w-80 bg-ng-bg-surface border border-ng shadow-2xl p-4 z-110" style="clip-path: var(--ng-clip-card)">
-      <div class="flex items-center justify-between mb-4">
-        <h3 class="text-xs font-bold text-white font-data uppercase tracking-widest flex items-center gap-2">
-            <Server size={14} class="text-cyan-ng" />
-            Hub Connections
-        </h3>
-        <button onClick={props.onClose} class="text-ng-muted hover:text-cyan-ng">
-            <X size={14} />
+    <div
+      ref={panel}
+      class="hub-panel"
+      role="dialog"
+      aria-label="Hub connections"
+    >
+      <div class="section-heading">
+        <h3>Hub connections</h3>
+        <button
+          class="icon-button"
+          aria-label="Close hub connections"
+          onClick={props.onClose}
+        >
+          <X size={17} />
         </button>
       </div>
-
-      <div class="space-y-2 mb-4 max-h-52 overflow-y-auto custom-scrollbar">
+      <p class="help-text">
+        Choose the device to manage. New workers launch on the selected hub's
+        machine.
+      </p>
+      <div class="hub-list">
         <For each={settingsStore.hubs}>
-            {(hub) => (
-                <div class={`flex items-center justify-between p-2 border transition-all ${
-                    settingsStore.activeHub === hub
-                    ? "border-cyan-ng/30"
-                    : "border-ng bg-ng-bg-deep hover:border-ng-border-hover"
-                }`} style="clip-path: var(--ng-clip-card-sm)">
-                    <button
-                        onClick={() => settingsActions.setActiveHub(hub)}
-                        class="flex-1 text-left flex items-center gap-2 truncate"
-                    >
-                        <div class={`w-1.5 h-1.5 ${settingsStore.activeHub === hub ? "bg-online" : "bg-ng-border"}`} style="clip-path: var(--ng-clip-badge)"></div>
-                        <span class={`text-xs font-data truncate ${settingsStore.activeHub === hub ? "text-cyan-ng" : "text-ng-secondary"}`}>
-                            {hub.replace(/^https?:\/\//, '')}
-                        </span>
-                    </button>
-
-                    <Show when={settingsStore.hubs.length > 1}>
-                        <button
-                            onClick={() => settingsActions.removeHub(hub)}
-                            class="text-ng-muted hover:text-offline p-1"
-                        >
-                            <Trash2 size={12} />
-                        </button>
-                    </Show>
-                </div>
-            )}
+          {(hub) => (
+            <div class="hub-row">
+              <button
+                class="hub-option"
+                aria-pressed={hub === settingsStore.activeHub}
+                onClick={() => {
+                  settingsActions.setActiveHub(hub);
+                  props.onClose();
+                }}
+              >
+                <span class="truncate">{hub.replace(/^https?:\/\//, "")}</span>
+                <Show when={hub === settingsStore.activeHub}>
+                  <Check size={16} />
+                </Show>
+              </button>
+              <Show when={settingsStore.hubs.length > 1}>
+                <button
+                  class="icon-button"
+                  aria-label={`Remove ${hub}`}
+                  onClick={() => settingsActions.removeHub(hub)}
+                >
+                  <Trash2 size={15} />
+                </button>
+              </Show>
+            </div>
+          )}
         </For>
       </div>
-
-      <form onSubmit={handleAddHub} class="relative">
+      <form onSubmit={add} class="form-stack">
+        <label for="new-hub" class="label">
+          Add a hub
+        </label>
         <input
-            type="text"
-            placeholder="http://192.168.1.50:3001"
-            class="input-field pr-8 text-xs font-data"
-            value={newHubUrl()}
-            onInput={(e) => setNewHubUrl(e.currentTarget.value)}
+          ref={input}
+          id="new-hub"
+          class="input-field"
+          value={url()}
+          placeholder="http://192.168.1.50:3001"
+          required
+          onInput={(e) => setUrl(e.currentTarget.value)}
         />
-        <button
-            type="submit"
-            class="absolute right-2 top-2 text-ng-muted hover:text-cyan-ng"
-            disabled={!newHubUrl()}
-        >
-            <Plus size={14} />
+        <Show when={error()}>
+          <p class="error-text" role="alert">
+            {error()}
+          </p>
+        </Show>
+        <button class="btn-primary" type="submit">
+          <Plus size={16} />
+          Add and connect
         </button>
       </form>
-      <Show when={error()}>
-          <p class="text-[10px] text-offline mt-2 font-data">{error()}</p>
-      </Show>
     </div>
   );
 }

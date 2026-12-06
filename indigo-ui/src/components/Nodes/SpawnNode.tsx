@@ -1,402 +1,479 @@
-import {
-  createSignal,
-  Show,
-  For,
-  createEffect,
-  JSXElement,
-  Setter,
-  Accessor,
-} from "solid-js";
-import { Power, Play, Activity } from "lucide-solid";
+import { createSignal, createEffect, For, Show } from "solid-js";
+import { useSearchParams } from "@solidjs/router";
+import { Check, Play, TriangleAlert } from "lucide-solid";
 import { settingsStore } from "~/lib/settingsStore";
-import type { ModelInfo } from "~/lib/types";
+import { errorMessage, hubRequest } from "~/lib/api";
+import type { ModelInfo, NodeInfo } from "~/lib/types";
 
-interface SpawnNodeProps {
-  activeHostModels: () => string[];
-  models: () => ModelInfo[] | undefined;
-  refetchNodes: () => void;
-}
-
-export default function SpawnNode(props: SpawnNodeProps) {
-  const [isSpawning, setIsSpawning] = createSignal(false);
-  const [mode, setMode] = createSignal<"local" | "hf" | "active">("local");
-
-  const [spawnConfig, setSpawnConfig] = createSignal({
-    port: 50052,
-    model_repo: "",
-    model_file: "",
-    mmproj_file: "",
-    gpu_layers: 0,
-  });
-
+type Source = "local" | "download" | "server";
+export default function SpawnNode(props: {
+  models: () => ModelInfo[];
+  nodes: () => NodeInfo[];
+  modelsLoading?: boolean;
+  modelsError?: string;
+  onSpawned: () => void;
+}) {
+  const [query] = useSearchParams();
+  const [source, setSource] = createSignal<Source>("local");
+  const [runtime, setRuntime] = createSignal("embedded");
+  const [port, setPort] = createSignal(50052);
+  const [model, setModel] = createSignal("");
+  const [repo, setRepo] = createSignal("");
+  const [projector, setProjector] = createSignal("");
+  const [gpuLayers, setGpuLayers] = createSignal(999);
+  const [context, setContext] = createSignal(8192);
+  const [serverUrl, setServerUrl] = createSignal("");
+  const [serverModel, setServerModel] = createSignal("");
+  const [serverPath, setServerPath] = createSignal("");
+  const [rpcServers, setRpcServers] = createSignal("");
+  const [modelName, setModelName] = createSignal("");
+  const [spawning, setSpawning] = createSignal(false);
+  const [error, setError] = createSignal("");
+  const [success, setSuccess] = createSignal("");
   createEffect(() => {
-    const modelFile = spawnConfig().model_file;
-    if (!modelFile || !props.models()) {
+    if (typeof query.model === "string") setModel(query.model);
+    if (query.source === "download" || query.source === "server")
+      setSource(query.source);
+  });
+  const files = () =>
+    props
+      .models()
+      .filter(
+        (m) =>
+          m.source !== "node" && !(m.is_projector ?? /mmproj/i.test(m.file)),
+      );
+  const switchSource = (value: Source) => {
+    setSource(value);
+    setModel("");
+    setProjector("");
+    setError("");
+    setSuccess("");
+  };
+  const launch = async (event: Event) => {
+    event.preventDefault();
+    setError("");
+    setSuccess("");
+    if (!Number.isInteger(port()) || port() < 1024 || port() > 65435) {
+      setError(
+        "Use a worker port between 1024 and 65435, leaving room for its HTTP port.",
+      );
       return;
     }
-
-    const baseName = modelFile
-      .replace(/-[qf]\d{1,2}(_[a-z0-9_]{1,4})?\.gguf$/i, "")
-      .replace(/\.gguf$/, "");
-
-    const mmprojFile = props
-      .models()
-      ?.find(
-        (m) =>
-          m.file.toLowerCase().includes("mmproj") && m.file.includes(baseName)
+    if (
+      props
+        .nodes()
+        .some((n) => n.port === port() && n.is_local && n.status !== "Failed")
+    ) {
+      setError(
+        "That port is already used by a local worker. Choose another port.",
       );
-
-    setSpawnConfig((prev) => {
-      const newMmproj = mmprojFile ? mmprojFile.file : "";
-      if (prev.mmproj_file === newMmproj) return prev;
-      return {
-        ...prev,
-        mmproj_file: newMmproj,
-      };
-    });
-  });
-
-  const spawnNode = async (e: Event) => {
-    e.preventDefault();
-    setIsSpawning(true);
-
-    try {
-      const body: {
-        port: number;
-        gpu_layers: number;
-        model_file?: string;
-        model_repo?: string;
-        mmproj_file?: string;
-      } = {
-        port: spawnConfig().port,
-        gpu_layers: spawnConfig().gpu_layers,
-      };
-
-      if (mode() === "local") {
-        body.model_file = spawnConfig().model_file;
-        body.mmproj_file = spawnConfig().mmproj_file;
+      return;
+    }
+    const body: Record<string, string | number> = {
+      port: port(),
+      gpu_layers: gpuLayers(),
+      n_ctx: context(),
+    };
+    if (modelName().trim()) body.model_name = modelName().trim();
+    if (source() === "server") {
+      try {
+        const url = new URL(serverUrl());
+        if (
+          !["http:", "https:"].includes(url.protocol) ||
+          url.username ||
+          url.password
+        )
+          throw new Error();
+      } catch {
+        setError(
+          "Enter an HTTP or HTTPS OpenAI compatible server URL without embedded credentials.",
+        );
+        return;
       }
-
-      if (mode() === "hf") {
-        body.model_repo = spawnConfig().model_repo;
-        body.model_file = spawnConfig().model_file;
+      body.backend_url = serverUrl().trim().replace(/\/+$/, "");
+      body.backend_model = serverModel().trim();
+    } else {
+      if (!model().trim().toLowerCase().endsWith(".gguf")) {
+        setError("Select or enter a GGUF model filename.");
+        return;
       }
-
-      if (mode() === "active") {
-        const selected = spawnConfig().model_file;
-        if (selected.endsWith(".gguf")) {
-          body.model_file = selected;
-        } else {
-          body.model_repo = selected;
+      body.model_file = model().trim();
+      if (source() === "download") body.model_repo = repo().trim();
+      if (runtime() === "llama-server") {
+        if (!serverPath().trim()) {
+          setError(
+            "Enter the absolute path to the llama-server executable on this hub.",
+          );
+          return;
         }
+        body.llama_server = serverPath().trim();
+        if (projector()) body.mmproj_file = projector();
+        if (rpcServers().trim()) body.rpc_servers = rpcServers().trim();
       }
-
-      const res = await fetch(`${settingsStore.activeHub}/nodes`, {
+    }
+    setSpawning(true);
+    try {
+      await hubRequest("/nodes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-
-      if (!res.ok) throw new Error(await res.text());
-
-      setSpawnConfig((prev) => ({
-        ...prev,
-        port: prev.port + 1,
-        model_repo: "",
-        model_file: "",
-        mmproj_file: "",
-      }));
-
-      props.refetchNodes();
-    } catch (err) {
-      alert("Failed to spawn node: " + err);
+      setSuccess(
+        "Worker launch requested. Follow its startup status in the worker list.",
+      );
+      setPort((value) => Math.min(value + 1, 65435));
+      props.onSpawned();
+    } catch (e) {
+      setError(errorMessage(e));
     } finally {
-      setIsSpawning(false);
+      setSpawning(false);
     }
   };
-
   return (
-    <div class="ng-card p-5 sticky top-6">
-      <div class="flex items-center gap-2 mb-5 text-cyan-ng">
-        <Power size={16} />
-        <h2 class="text-sm font-bold text-white font-data uppercase tracking-widest">Initialize Node</h2>
+    <section class="panel spawn-panel">
+      <div class="section-heading">
+        <h2>Launch a worker</h2>
+        <Play size={16} class="text-cyan-ng" />
       </div>
-
-      {/* MODE SELECT */}
-      <div class="flex bg-ng-bg-deep p-1 border border-ng mb-5" style="clip-path: var(--ng-clip-card-sm)">
-        {(["local", "active", "hf"] as const).map((m) => (
-          <button
-            type="button"
-            class={`flex-1 text-[10px] font-bold uppercase tracking-wider py-1.5 transition-all font-data ${
-              mode() === m
-                ? "text-cyan-ng"
-                : "text-ng-muted hover:text-ng-secondary"
-            }`}
-            style={mode() === m ? "clip-path: var(--ng-clip-card-sm); background: var(--ng-bg-elevated)" : ""}
-            onClick={() => setMode(m)}
-          >
-            {m === "local" ? "Local" : m === "active" ? "Clone" : "HF"}
-          </button>
-        ))}
+      <p class="help-text" style="margin-bottom: 19px">
+        Runs on{" "}
+        <strong style="color: #d2d7e6">
+          {settingsStore.activeHub.replace(/^https?:\/\//, "")}
+        </strong>
+      </p>
+      <div
+        class="segmented"
+        role="group"
+        aria-label="Model source"
+        style="margin-bottom: 20px"
+      >
+        <For each={["local", "download", "server"] as const}>
+          {(value) => (
+            <button
+              type="button"
+              aria-pressed={source() === value}
+              disabled={spawning()}
+              onClick={() => switchSource(value)}
+            >
+              {value === "local"
+                ? "Local file"
+                : value === "download"
+                  ? "Download"
+                  : "Attach server"}
+            </button>
+          )}
+        </For>
       </div>
-
-      <form onSubmit={spawnNode} class="space-y-4">
-        {/* PORT */}
-        <div class="space-y-1">
-          <label class="label">Port Allocation</label>
-          <input
-            type="number"
-            required
-            class="input-field font-data text-sm"
-            value={spawnConfig().port}
-            onInput={(e) =>
-              setSpawnConfig({
-                ...spawnConfig(),
-                port: parseInt(e.currentTarget.value),
-              })
-            }
-          />
-        </div>
-
-        {/* LOCAL */}
-        <Show when={mode() === "local"}>
-          <div class="space-y-1">
-            <label class="label">Model File</label>
-            <select
-              required
-              class="input-field"
-              value={spawnConfig().model_file}
-              onChange={(e) =>
-                setSpawnConfig({
-                  ...spawnConfig(),
-                  model_file: e.currentTarget.value,
-                })
-              }
-            >
-              <option value="" disabled>
-                Select .gguf file...
-              </option>
-              <For each={props.models()}>
-                {(m) => <option value={m.file}>{m.name}</option>}
-              </For>
-            </select>
-          </div>
-
-          <div class="space-y-1">
-            <label class="label">Multimodal Projector (Optional)</label>
-            <select
-              class="input-field disabled:opacity-50 disabled:cursor-not-allowed"
-              value={spawnConfig().mmproj_file}
-              disabled={(() => {
-                const m = spawnConfig().model_file.toLowerCase();
-                return !(
-                  m.includes("vision") ||
-                  m.includes("llava") ||
-                  m.includes("moondream") ||
-                  m.includes("clip") ||
-                  m.includes("omni") ||
-                  m.includes("minicpm")
-                );
-              })()}
-              onChange={(e) =>
-                setSpawnConfig({
-                  ...spawnConfig(),
-                  mmproj_file: e.currentTarget.value,
-                })
-              }
-            >
-              <option value="">
-                {(() => {
-                  const m = spawnConfig().model_file.toLowerCase();
-                  const isVision =
-                    m.includes("vision") ||
-                    m.includes("llava") ||
-                    m.includes("moondream") ||
-                    m.includes("clip") ||
-                    m.includes("omni") ||
-                    m.includes("minicpm");
-                  return isVision
-                    ? "None (Text-only)"
-                    : "Not available for this model";
-                })()}
-              </option>
-              <For
-                each={props
-                  .models()
-                  ?.filter((m) => m.file.toLowerCase().includes("mmproj"))}
+      <form class="form-stack" onSubmit={launch}>
+        <fieldset
+          disabled={spawning()}
+          class="form-stack"
+          style="border: 0; padding: 0; margin: 0; min-width: 0"
+        >
+          <Show when={source() !== "server"}>
+            <Show when={source() === "download"}>
+              <div>
+                <label class="label" for="model-repo">
+                  Hugging Face repository
+                </label>
+                <input
+                  id="model-repo"
+                  class="input-field"
+                  required
+                  value={repo()}
+                  placeholder="owner/model-GGUF"
+                  pattern="[^\s/]+/[^\s]+"
+                  onInput={(e) => setRepo(e.currentTarget.value)}
+                />
+              </div>
+            </Show>
+            <div>
+              <label class="label" for="model-file">
+                {source() === "local"
+                  ? "Model file on this hub"
+                  : "GGUF filename"}
+              </label>
+              <Show
+                when={source() === "local"}
+                fallback={
+                  <input
+                    id="model-file"
+                    class="input-field"
+                    required
+                    value={model()}
+                    placeholder="model-Q4_K_M.gguf"
+                    onInput={(e) => setModel(e.currentTarget.value)}
+                  />
+                }
               >
-                {(m) => <option value={m.file}>{m.name}</option>}
-              </For>
-            </select>
-          </div>
-        </Show>
-
-        {/* ACTIVE */}
-        <Show when={mode() === "active"}>
-          <div class="space-y-1">
-            <label class="label">Source Node</label>
-            <select
-              required
-              class="input-field"
-              value={spawnConfig().model_file}
-              onChange={(e) =>
-                setSpawnConfig({
-                  ...spawnConfig(),
-                  model_file: e.currentTarget.value,
-                })
-              }
-            >
-              <option value="" disabled>
-                Select active model...
-              </option>
-              <For each={props.activeHostModels()}>
-                {(m) => <option value={m}>{m}</option>}
-              </For>
-            </select>
-
-            <Show when={props.activeHostModels().length === 0}>
-              <p class="text-[10px] text-warning flex items-center gap-1 font-data">
-                <Activity size={10} />
-                No local nodes running.
+                <select
+                  id="model-file"
+                  class="input-field"
+                  required
+                  disabled={props.modelsLoading}
+                  value={model()}
+                  onChange={(e) => setModel(e.currentTarget.value)}
+                >
+                  <option value="">
+                    {props.modelsLoading
+                      ? "Loading files…"
+                      : "Select a GGUF model"}
+                  </option>
+                  <For each={files().map((file) => file.file)}>
+                    {(file) => (
+                      <option value={file}>
+                        {files().find((model) => model.file === file)?.name ||
+                          file}
+                      </option>
+                    )}
+                  </For>
+                </select>
+                <Show when={props.modelsError}>
+                  <p class="error-text" style="margin-top: 8px">
+                    {props.modelsError}
+                  </p>
+                </Show>
+                <Show when={!props.modelsLoading && !files().length}>
+                  <p class="field-help">
+                    No local models found. Choose Download or place GGUF files
+                    in the hub's model directory.
+                  </p>
+                </Show>
+              </Show>
+            </div>
+            <div>
+              <label class="label" for="worker-runtime">
+                Inference runtime
+              </label>
+              <select
+                id="worker-runtime"
+                class="input-field"
+                value={runtime()}
+                onChange={(e) => setRuntime(e.currentTarget.value)}
+              >
+                <option value="embedded">Built-in llama.cpp</option>
+                <option value="llama-server">Upstream llama-server</option>
+              </select>
+              <p class="field-help">
+                Use a current llama-server build for the newest architectures or
+                network GPU sharing.
               </p>
+            </div>
+            <Show when={runtime() === "llama-server"}>
+              <div>
+                <label class="label" for="server-path">
+                  llama-server executable
+                </label>
+                <input
+                  id="server-path"
+                  class="input-field"
+                  required
+                  value={serverPath()}
+                  placeholder="C:\llama.cpp\llama-server.exe"
+                  onInput={(e) => setServerPath(e.currentTarget.value)}
+                />
+                <p class="field-help">
+                  Absolute path on the hub device, built with the GPU backend
+                  you need.
+                </p>
+              </div>
+              <div>
+                <label class="label" for="rpc-servers">
+                  RPC peers <span class="help-text">optional</span>
+                </label>
+                <input
+                  id="rpc-servers"
+                  class="input-field"
+                  value={rpcServers()}
+                  placeholder="192.168.1.20:50053,192.168.1.21:50053"
+                  onInput={(e) => setRpcServers(e.currentTarget.value)}
+                />
+                <p class="field-help">
+                  Start llama.cpp rpc-server on each trusted peer. The model is
+                  split by llama-server across these devices.
+                </p>
+              </div>
+            </Show>
+          </Show>
+          <Show when={source() === "server"}>
+            <div>
+              <label class="label" for="backend-url">
+                Server base URL
+              </label>
+              <input
+                id="backend-url"
+                type="url"
+                required
+                class="input-field"
+                placeholder="http://127.0.0.1:8080/v1"
+                value={serverUrl()}
+                onInput={(e) => setServerUrl(e.currentTarget.value)}
+              />
+              <p class="field-help">
+                OpenAI compatible llama-server, Ollama, or another server
+                reachable from the hub's worker process.
+              </p>
+            </div>
+            <div>
+              <label class="label" for="backend-model">
+                Server model ID
+              </label>
+              <input
+                id="backend-model"
+                required
+                class="input-field"
+                placeholder="Model ID from the server's /v1/models"
+                value={serverModel()}
+                onInput={(e) => setServerModel(e.currentTarget.value)}
+              />
+            </div>
+          </Show>
+          <div class="field-pair">
+            <div>
+              <label class="label" for="worker-port">
+                Worker port
+              </label>
+              <input
+                id="worker-port"
+                class="input-field"
+                type="number"
+                min="1024"
+                max="65435"
+                step="1"
+                required
+                value={port()}
+                onInput={(e) => setPort(e.currentTarget.valueAsNumber)}
+              />
+            </div>
+            <Show when={source() !== "server"}>
+              <div>
+                <label class="label" for="gpu-layers">
+                  GPU offload
+                </label>
+                <select
+                  id="gpu-layers"
+                  class="input-field"
+                  value={gpuLayers()}
+                  onChange={(e) => setGpuLayers(Number(e.currentTarget.value))}
+                >
+                  <option value="999">All layers</option>
+                  <option value="32">32 layers</option>
+                  <option value="16">16 layers</option>
+                  <option value="0">CPU only</option>
+                </select>
+              </div>
             </Show>
           </div>
-        </Show>
-
-        {/* HUGGINGFACE */}
-        <Show when={mode() === "hf"}>
-          <div class="space-y-1">
-            <label class="label">Repository ID</label>
-            <input
-              type="text"
-              required
-              class="input-field font-data text-xs"
-              placeholder="microsoft/Phi-3-mini-4k-instruct-gguf"
-              value={spawnConfig().model_repo}
-              onInput={(e) =>
-                setSpawnConfig({
-                  ...spawnConfig(),
-                  model_repo: e.currentTarget.value,
-                })
-              }
-            />
+          <details class="advanced">
+            <summary>Advanced options</summary>
+            <div class="form-stack">
+              <div>
+                <label class="label" for="public-model-name">
+                  Public model name <span class="help-text">optional</span>
+                </label>
+                <input
+                  id="public-model-name"
+                  class="input-field"
+                  value={modelName()}
+                  placeholder="Use the same name for replicas"
+                  onInput={(e) => setModelName(e.currentTarget.value)}
+                />
+                <p class="field-help">
+                  Give replicas the same serving identity to distribute requests
+                  between them.
+                </p>
+              </div>
+              <Show when={source() !== "server"}>
+                <div>
+                  <label class="label" for="context-size">
+                    Context window (tokens)
+                  </label>
+                  <input
+                    id="context-size"
+                    class="input-field"
+                    type="number"
+                    min="512"
+                    max="1048576"
+                    step="1"
+                    value={context()}
+                    required
+                    onInput={(e) => setContext(e.currentTarget.valueAsNumber)}
+                  />
+                  <p class="field-help">
+                    Larger context windows use more memory. Stay within the
+                    model's trained context.
+                  </p>
+                </div>
+                <Show
+                  when={source() === "local" && runtime() === "llama-server"}
+                >
+                  <div>
+                    <label class="label" for="projector-file">
+                      Vision projector <span class="help-text">optional</span>
+                    </label>
+                    <select
+                      id="projector-file"
+                      class="input-field"
+                      value={projector()}
+                      onChange={(e) => setProjector(e.currentTarget.value)}
+                    >
+                      <option value="">Text only / no projector</option>
+                      <For
+                        each={props
+                          .models()
+                          .filter(
+                            (m) =>
+                              m.source !== "node" &&
+                              (m.is_projector ?? /mmproj/i.test(m.file)),
+                          )
+                          .map((m) => m.file)}
+                      >
+                        {(file) => (
+                          <option value={file}>
+                            {props.models().find((model) => model.file === file)
+                              ?.name || file}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                    <p class="field-help">
+                      Choose the matching projector explicitly. Support depends
+                      on the runtime and model.
+                    </p>
+                  </div>
+                </Show>
+              </Show>
+            </div>
+          </details>
+        </fieldset>
+        <Show when={error()}>
+          <div class="notice error" role="alert" style="margin: 0">
+            <TriangleAlert size={16} />
+            <p>{error()}</p>
           </div>
-
-          <div class="space-y-1">
-            <label class="label">Filename</label>
-            <input
-              type="text"
-              required
-              class="input-field font-data text-xs"
-              placeholder="Phi-3-mini-4k-instruct-q4.gguf"
-              value={spawnConfig().model_file}
-              onInput={(e) =>
-                setSpawnConfig({
-                  ...spawnConfig(),
-                  model_file: e.currentTarget.value,
-                })
-              }
-            />
+        </Show>
+        <Show when={success()}>
+          <div class="notice success" role="status" style="margin: 0">
+            <Check size={16} />
+            <p>{success()}</p>
           </div>
         </Show>
-
-        {/* GPU */}
-        <div class="space-y-1">
-          <label class="label">GPU Offload</label>
-            <ToggleButton
-              levels={["None", "Low", "High", "Max"]}
-              selectedLevel="None"
-              spawnConfig={{ get: spawnConfig, set: setSpawnConfig }}
-            />
-        </div>
-
-        {/* SUBMIT */}
         <button
+          class="btn-primary"
           type="submit"
-          disabled={isSpawning()}
-          class="btn-primary w-full flex items-center justify-center gap-2 group py-3"
+          disabled={spawning()}
+          style="width: 100%"
         >
-          <Show when={!isSpawning()} fallback={<span class="font-data text-xs uppercase tracking-wider">Initializing...</span>}>
-            <Play
-              size={16}
-              class="group-hover:text-emerald-300 transition-colors"
-            />
-            <span class="font-data text-xs uppercase tracking-wider">Launch Node</span>
+          <Show when={spawning()} fallback={<Play size={15} />}>
+            <span class="spinner" />
           </Show>
+          {spawning()
+            ? "Requesting launch…"
+            : source() === "server"
+              ? "Attach inference server"
+              : "Launch worker"}
         </button>
       </form>
-    </div>
+    </section>
   );
 }
-
-interface ToggleButtonProps {
-  levels: string[];
-  selectedLevel: string;
-  spawnConfig: {
-    get: Accessor<{
-      gpu_layers: number;
-      port: number;
-      model_repo: string;
-      model_file: string;
-      mmproj_file: string;
-    }>;
-    set: Setter<{
-      gpu_layers: number;
-      port: number;
-      model_repo: string;
-      model_file: string;
-      mmproj_file: string;
-    }>;
-  };
-  children?: JSXElement;
-}
-
-const ToggleButton = (props: ToggleButtonProps) => {
-  const [level, setLevel] = createSignal(props.selectedLevel);
-
-  createEffect(() => {
-    const button = document.querySelector(
-      'button[aria-controls="toggle-level"]'
-    ) as HTMLButtonElement;
-    if (button) {
-      if (level() === props.selectedLevel) {
-        button.classList.add("bg-indigo-900");
-        button.classList.remove("bg-indigo-500/10");
-      } else {
-        button.classList.add("bg-indigo-500/10");
-        button.classList.remove("bg-indigo-900");
-      }
-    }
-  });
-
-  return (
-    <div class="flex justify-between items-center gap-2 flex-wrap">
-      {props.levels.map((lvl) => (
-        <button
-          type="button"
-          class={`px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider font-data transition-all duration-200 border ${
-            level() === lvl
-              ? "text-cyan-ng border-cyan-ng/40"
-              : "text-ng-muted border-ng hover:border-ng-border-hover hover:text-ng-secondary"
-          }`}
-          style={level() === lvl ? "clip-path: var(--ng-clip-card-sm); background: var(--ng-cyan-glow)" : "clip-path: var(--ng-clip-card-sm)"}
-          onClick={() => {
-            setLevel(lvl);
-            let gpuLayers = 0;
-            if (lvl === "Low") gpuLayers = 16;
-            else if (lvl === "High") gpuLayers = 32;
-            else if (lvl === "Max") gpuLayers = 64;
-
-            props.spawnConfig.set({
-              ...props.spawnConfig.get(),
-              gpu_layers: gpuLayers,
-            });
-          }}
-          aria-pressed={level() === lvl}
-        >
-          {lvl}
-        </button>
-      ))}
-    </div>
-  );
-};

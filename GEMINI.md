@@ -1,84 +1,15 @@
-# Indigo Project Context
+# Indigo project context
 
-## Project Overview
+Indigo is a Rust hub/worker system with a static SolidJS/Router/Vite UI for local and trusted-network inference. Read `README.md`, `docs/ARCHITECTURE.md`, `docs/PROTOCOL.md`, and `docs/NODE_RUNTIME.md` for current behavior and commands.
 
-**Indigo** is a distributed AI inference and orchestration system. It separates the orchestration logic (Hub) from the compute-heavy inference tasks (Node), allowing for flexible deployment and management of AI agents.
+The hub (`indigo-core/crates/indigo-hub`) owns worker processes, tracks readiness, routes strictly by serving model, and exposes OpenAI Chat Completions/Models on HTTP 3001 plus gRPC registration on 3002. Both default to loopback. `cluster.rs` owns process lifecycle and bounded model inventory. `openai_gateway.rs` owns protocol validation/passthrough. Legacy tools are disabled by default.
 
-### Core Architecture
+The worker (`indigo-core/crates/indigo-node`) supports embedded llama.cpp text inference, managed llama-server with optional RPC GPU peers, and existing OpenAI-compatible backends. It uses a pinned llama-cpp-2 dependency, not Candle. Accelerator features are optional and must be selected explicitly. A proxy-only build skips C++/CUDA compilation.
 
-*   **Indigo Hub (`indigo-core/crates/indigo-hub`):** The central authority and orchestrator.
-    *   **Role:** Manages client connections (WebSockets), orchestrates inference tasks, maintains state (SQLite), and handles tool execution (Agents).
-    *   **Tech Stack:** Rust, Axum (HTTP/WS), Tonic (gRPC), Tokio.
-    *   **Ports:** HTTP/WS on `3001`, gRPC on `3002`.
-*   **Indigo Node (`indigo-core/crates/indigo-node`):** The inference worker.
-    *   **Role:** Performs LLM inference using the Candle framework. Connects to the Hub via gRPC to receive tasks and stream tokens.
-    *   **Tech Stack:** Rust, Candle, Tonic (gRPC).
-    *   **Ports:** gRPC (default `50050`), HTTP Tool API (default `50150`).
-*   **Indigo UI (`indigo-ui`):** The user interface.
-    *   **Role:** A web-based chat interface for interacting with Agents and managing the system.
-    *   **Tech Stack:** TypeScript, SolidStart (SolidJS), Vinxi, TailwindCSS.
+Common messages and protobuf source live in `indigo-common` and `indigo-core/proto/inference.proto`. Rebuild hub/workers together after changing the wire contract.
 
-## Building and Running
+The UI (`indigo-ui`) uses SolidJS/TypeScript/Vinxi. Primary workflows are Overview, Nodes, Models, Playground, and Connect. Display actual API state, sanitize generated Markdown, preserve request cancellation, and avoid fabricated device/load telemetry.
 
-### Prerequisites
+Agent harnesses own tools and MCP connections. Indigo transports native tool calls without executing them. Network GPU tensor sharing is explicitly delegated to upstream llama-server RPC; Indigo gRPC distributes separate requests among worker replicas. Node registration validates protocol version 2. Authentication/TLS, automatic RPC peer deployment, Responses API, and persistent cluster state are not implemented.
 
-*   **Rust:** Latest stable toolchain (`rustup update`).
-*   **Node.js:** Version 22+ (as specified in `package.json`).
-*   **Protobuf Compiler:** Required for building the gRPC definitions (e.g., `protoc`).
-
-### Backend (Indigo Core)
-
-The backend is a Rust workspace located in `indigo-core`.
-
-1.  **Build:**
-    ```bash
-    cd indigo-core
-    cargo build
-    ```
-
-2.  **Run Hub:**
-    ```bash
-    cargo run -p indigo-hub
-    # Optional: Run with a local sidecar node
-    cargo run -p indigo-hub -- --with-sidecar
-    ```
-
-3.  **Run Node:**
-    ```bash
-    cargo run -p indigo-node -- --model-file <path-to-gguf> --port 50050
-    ```
-
-### Frontend (Indigo UI)
-
-The frontend is a SolidStart application located in `indigo-ui`.
-
-1.  **Install Dependencies:**
-    ```bash
-    cd indigo-ui
-    npm install
-    ```
-
-2.  **Run Development Server:**
-    ```bash
-    npm run dev
-    ```
-    This typically starts the UI on `http://localhost:3000`.
-
-## Development Conventions
-
-*   **Rust Workspace:** The `indigo-core` directory is a Cargo workspace. Shared logic and protobuf definitions reside in `indigo-common`.
-*   **Protobufs:** Interface definitions are in `indigo-core/proto/inference.proto`. Changes here require rebuilding `indigo-common` to regenerate Rust code.
-*   **Communication:**
-    *   **Node <-> Hub:** gRPC for registration and inference streaming.
-    *   **Client <-> Hub:** WebSockets for chat streaming, HTTP for REST API.
-*   **Tooling:**
-    *   **Linting:** `cargo clippy` for Rust, `eslint` (implied) for TypeScript.
-    *   **Formatting:** `cargo fmt` for Rust, `prettier` (implied) for TypeScript.
-
-## Key Directories
-
-*   `indigo-core/crates/indigo-hub`: Source for the Hub service.
-*   `indigo-core/crates/indigo-node`: Source for the Node service.
-*   `indigo-core/crates/indigo-common`: Shared Rust crates and generated protobuf code.
-*   `indigo-ui/src`: Source code for the SolidStart frontend.
-*   `docs/`: Architecture and Protocol documentation.
+Verification: `cargo fmt`, portable `cargo test --workspace --no-default-features --locked`, `cargo clippy`, `node scripts/integration-smoke.mjs`, and UI `npm run typecheck`/`npm run build`. Native accelerator/model testing requires the corresponding toolchain/hardware and is separate from portable CI.

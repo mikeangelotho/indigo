@@ -1,925 +1,727 @@
 mod llm;
 
-use crate::llm::InferenceEngine;
-use axum::{extract::State, routing::get, Json, Router};
+use anyhow::{bail, Context, Result};
+use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
 use clap::Parser;
-use glob::glob;
-use indigo_common::inference::inference_service_client::InferenceServiceClient;
-use indigo_common::inference::inference_service_server::{
-    InferenceService, InferenceServiceServer,
-};
 use indigo_common::inference::{
-    InferenceRequest, InferenceResponse, McpRequest, McpResponse, McpToolExecutionRequest,
-    McpToolExecutionResponse, NodeRegistration, NodeToolsRequest, NodeToolsResponse, PingRequest,
-    PingResponse, RegistrationResponse, ToolDefinition, ToolExecutionRequest,
-    ToolExecutionResponse, ToolListRequest, ToolListResponse, ToolRegistryRequest,
-    ToolRegistryResponse, ToolType, ToolUnregisterRequest, ToolUpdateRequest, ToolConfig, NativeConfig,
+    inference_service_client::InferenceServiceClient,
+    inference_service_server::{InferenceService, InferenceServiceServer},
+    *,
 };
-use indigo_common::{ChatMessage, McpJsonResponse, McpPayload, ToolCallInfo};
+use llm::{GenerationEvent, InferenceEngine, MAX_REQUEST_BYTES};
 use prost::Message;
-use regex::Regex;
-use serde::Serialize;
-use std::io::Cursor;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::collections::HashMap;
-use tokio_stream::Stream;
-use tonic::{transport::Server, Request, Response, Status};
+use serde_json::json;
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    pin::Pin,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{Child, Command},
+    sync::watch,
+};
+use tokio_stream::{wrappers::TcpListenerStream, Stream};
+use tonic::{
+    transport::{Endpoint, Server},
+    Request, Response, Status,
+};
 
-/// Indigo Node for distributed inference
+/// Host a GGUF model or bridge a current OpenAI-compatible engine into an Indigo GPU pool.
 #[derive(Parser, Debug)]
-#[command(author, version, about, long_about = None)]
+#[command(author, version, about)]
 struct Args {
+    /// Hugging Face model repository (optional when using a local file)
     #[arg(long)]
     model_repo: Option<String>,
-    #[arg(long, default_value_t = String::from("Phi-3-mini-4k-instruct-q4.gguf"))]
-    model_file: String,
-    #[arg(long, default_value_t = String::from("127.0.0.1"))]
+    /// Local GGUF path or filename in --model-repo
+    #[arg(long)]
+    model_file: Option<String>,
+    #[arg(long, default_value = "./models")]
+    model_cache: PathBuf,
+    /// API base URL of a running llama-server/vLLM/other OpenAI-compatible engine
+    #[arg(long, conflicts_with = "llama_server")]
+    backend_url: Option<String>,
+    /// Model ID understood by the upstream engine; otherwise discovered from /v1/models
+    #[arg(long)]
+    backend_model: Option<String>,
+    /// Start and manage this llama-server executable instead of loading the embedded backend
+    #[arg(long)]
+    llama_server: Option<PathBuf>,
+    /// llama-server port (defaults to gRPC port + 200)
+    #[arg(long)]
+    backend_port: Option<u16>,
+    /// Comma-separated llama.cpp RPC GPU peers; requires --llama-server built with RPC support
+    #[arg(long, requires = "llama_server")]
+    rpc_servers: Option<String>,
+    /// Seconds allowed for managed llama-server model loading
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
+    startup_timeout: u64,
+    #[arg(long, default_value = "127.0.0.1")]
     set_hub_ip: String,
-
-    #[arg(long, default_value_t = String::from("127.0.0.1"))]
-    set_node_ip: String,
-
-    /// IP address to advertise to the Hub (defaults to set-node-ip if unset)
+    /// Full hub gRPC URL; overrides --set-hub-ip and supports a custom hub port
+    #[arg(long)]
+    hub_url: Option<String>,
+    #[arg(long, default_value = "127.0.0.1")]
+    set_node_ip: IpAddr,
+    /// Reachable address advertised to the hub (required for wildcard binds)
     #[arg(long)]
     advertise_ip: Option<String>,
-
-    /// Port to run the gRPC server on
-    #[arg(long, default_value_t = 50050)]
+    #[arg(long, default_value_t = 50050, value_parser = clap::value_parser!(u16).range(1..))]
     port: u16,
-
-    /// Unique identifier for this node
-    #[arg(long, default_value = "node-1")]
-    node_id: String,
-
-    /// Number of layers to offload to GPU (CUDA)
-    #[arg(long, default_value_t = 64)]
+    /// Health HTTP port (defaults to gRPC port + 100)
+    #[arg(long)]
+    http_port: Option<u16>,
+    #[arg(long)]
+    node_id: Option<String>,
+    /// Public model name advertised to the hub; defaults to the model/backend ID
+    #[arg(long)]
+    model_name: Option<String>,
+    /// Number of layers to offload; build embedded nodes with --features cuda/vulkan/metal
+    #[arg(long, default_value_t = 99)]
     gpu_layers: u32,
-
-    /// Context window size for the model (tokens)
-    #[arg(long, default_value_t = 32768)]
+    #[arg(long, default_value_t = 8192, value_parser = clap::value_parser!(u32).range(128..=1_048_576))]
     n_ctx: u32,
-
-    /// Batch size for token processing (tokens)
-    #[arg(long, default_value_t = 1024)]
+    #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(1..=8192))]
     n_batch: u32,
-
-    /// Run in standard I/O mode (Sidecar) instead of gRPC
+    #[arg(long, value_parser = clap::value_parser!(i32).range(1..=1024))]
+    threads: Option<i32>,
+    /// Admission limit for external engines (the embedded backend always uses one context)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=128))]
+    max_concurrent: u32,
+    /// Legacy length-prefixed protobuf transport; logs always go to stderr
     #[arg(long)]
     stdio: bool,
-
-    /// Path to multimodal projector file (e.g., mmproj-model-f16.gguf)
-    #[arg(long)]
-    mmproj: Option<String>,
+    /// Multimodal projector; supported by managed llama-server
+    #[arg(long, requires = "llama_server")]
+    mmproj: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
-pub struct MyInferenceService {
-    engine: Arc<Mutex<InferenceEngine>>,
-    tools: Arc<Mutex<HashMap<String, ToolDefinition>>>,
+struct MyInferenceService {
+    engine: Arc<InferenceEngine>,
+    node_id: String,
+    model_name: String,
+}
+
+fn generation_response(event: GenerationEvent) -> InferenceResponse {
+    InferenceResponse {
+        token: event.token,
+        chat_response_json: event.chat_response_json,
+        finish_reason: event.finish_reason,
+        ..Default::default()
+    }
+}
+fn error_response(error: impl ToString) -> InferenceResponse {
+    InferenceResponse {
+        status: 2,
+        error_message: error.to_string(),
+        ..Default::default()
+    }
+}
+fn success_response(finish_reason: String) -> InferenceResponse {
+    InferenceResponse {
+        status: 1,
+        finish_reason,
+        ..Default::default()
+    }
+}
+fn harness_owned() -> Status {
+    Status::unimplemented(
+        "Indigo nodes provide inference. Configure and execute tools in your client agent harness.",
+    )
+}
+
+fn backend_http_status(error: &anyhow::Error) -> Option<Status> {
+    let backend = error.downcast_ref::<llm::BackendHttpError>()?;
+    let code = match backend.status {
+        400 | 422 => tonic::Code::InvalidArgument,
+        401 => tonic::Code::Unauthenticated,
+        403 => tonic::Code::PermissionDenied,
+        404 | 410 => tonic::Code::NotFound,
+        408 | 504 => tonic::Code::DeadlineExceeded,
+        409 => tonic::Code::Aborted,
+        413 | 429 => tonic::Code::ResourceExhausted,
+        502 | 503 => tonic::Code::Unavailable,
+        _ => tonic::Code::Internal,
+    };
+    Some(Status::new(code, error.to_string()))
 }
 
 #[tonic::async_trait]
 impl InferenceService for MyInferenceService {
     type RunInferenceStream = Pin<Box<dyn Stream<Item = Result<InferenceResponse, Status>> + Send>>;
 
-    async fn register_tool(
-        &self,
-        request: Request<ToolRegistryRequest>,
-    ) -> Result<Response<ToolRegistryResponse>, Status> {
-        let req = request.into_inner();
-        if let Some(tool) = req.tool {
-            let mut tools = self.tools.lock().unwrap();
-            tools.insert(tool.name.clone(), tool.clone());
-            println!("Registered tool: {}", tool.name);
-            Ok(Response::new(ToolRegistryResponse {
-                success: true,
-                message: "Tool registered successfully".to_string(),
-                tool: Some(tool),
-            }))
-        } else {
-             Err(Status::invalid_argument("No tool provided"))
-        }
-    }
-
-    async fn unregister_tool(
-        &self,
-        request: Request<ToolUnregisterRequest>,
-    ) -> Result<Response<ToolRegistryResponse>, Status> {
-        let req = request.into_inner();
-        let mut tools = self.tools.lock().unwrap();
-        if tools.remove(&req.tool_id).is_some() {
-             Ok(Response::new(ToolRegistryResponse {
-                success: true,
-                message: "Tool unregistered".to_string(),
-                tool: None,
-            }))
-        } else {
-             Err(Status::not_found("Tool not found"))
-        }
-    }
-
-    async fn update_tool(
-        &self,
-        request: Request<ToolUpdateRequest>,
-    ) -> Result<Response<ToolRegistryResponse>, Status> {
-         let req = request.into_inner();
-        if let Some(tool) = req.tool {
-            let mut tools = self.tools.lock().unwrap();
-             if tools.contains_key(&req.tool_id) {
-                 tools.insert(req.tool_id, tool.clone());
-                 Ok(Response::new(ToolRegistryResponse {
-                    success: true,
-                    message: "Tool updated".to_string(),
-                    tool: Some(tool),
-                }))
-             } else {
-                  Err(Status::not_found("Tool not found"))
-             }
-        } else {
-             Err(Status::invalid_argument("No tool provided"))
-        }
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Request<ToolListRequest>,
-    ) -> Result<Response<ToolListResponse>, Status> {
-        let tools = self.tools.lock().unwrap();
-        let list = tools.values().cloned().collect();
-        Ok(Response::new(ToolListResponse { tools: list }))
-    }
-
-    async fn execute_mcp_tool(
-        &self,
-        _request: Request<McpToolExecutionRequest>,
-    ) -> Result<Response<McpToolExecutionResponse>, Status> {
-        Err(Status::unimplemented(
-            "Node does not support direct MCP tool execution yet",
-        ))
-    }
-
-    async fn handle_mcp(
-        &self,
-        request: Request<McpRequest>,
-    ) -> Result<Response<McpResponse>, Status> {
-        let req = request.into_inner();
-        println!("Received MCP message (len={})", req.json_message.len());
-
-        // 1. Try Parse as McpPayload (Structured)
-        let payload: McpPayload = match serde_json::from_str(&req.json_message) {
-            Ok(p) => p,
-            Err(_) => {
-                // 2. Fallback: Try "prompt" or "content"
-                let json: serde_json::Value = serde_json::from_str(&req.json_message)
-                    .unwrap_or(serde_json::json!({ "prompt": req.json_message }));
-
-                let prompt = json["prompt"]
-                    .as_str()
-                    .or_else(|| json["content"].as_str())
-                    .unwrap_or(&req.json_message)
-                    .to_string();
-
-                McpPayload {
-                    messages: vec![ChatMessage {
-                        role: "user".to_string(),
-                        content: serde_json::Value::String(prompt),
-                        tool_calls: None,
-                        tool_call_id: None,
-                    }],
-                    tools: None,
-                    max_tokens: Some(2048),
-                    temperature: Some(0.2),
-                }
-            }
-        };
-
-        let engine_clone = self.engine.clone();
-
-        // For MCP, blocking generation
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-
-        let tools_clone = payload.tools.clone();
-        let msgs_clone = payload.messages.clone();
-        let max_tok = payload.max_tokens.unwrap_or(2048);
-        let temp = payload.temperature.unwrap_or(0.0);
-
-        tokio::spawn(async move {
-            let mut internal_rx = InferenceEngine::generate_stream(
-                engine_clone,
-                "".to_string(), // Unused if messages are present
-                Some(msgs_clone),
-                tools_clone,
-                max_tok,
-                temp,
-                None, // No image for MCP yet
-                None, // No stop tokens for direct MCP yet
-            );
-            while let Some(res) = internal_rx.recv().await {
-                let _ = tx.send(res);
-            }
-        });
-
-        let mut full_response = String::new();
-        while let Some(res) = rx.recv().await {
-            match res {
-                Ok(token) => full_response.push_str(&token),
-                Err(e) => {
-                    return Err(Status::internal(format!("Inference error: {}", e)));
-                }
-            }
-        }
-
-        // 3. Heuristic: Is it a tool call?
-        // We instructed the model to output {"function_name": ...}
-        // Let's see if we can parse the whole response as JSON containing that
-        let tool_calls =
-            if let Ok(json_output) = serde_json::from_str::<serde_json::Value>(&full_response) {
-                if let Some(fname) = json_output.get("function_name").and_then(|v| v.as_str()) {
-                    let args = json_output
-                        .get("arguments_json")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("{}");
-                    Some(vec![ToolCallInfo {
-                        function_name: fname.to_string(),
-                        arguments_json: args.to_string(),
-                    }])
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-        let resp_obj = McpJsonResponse {
-            role: "assistant".to_string(),
-            content: if tool_calls.is_some() {
-                None
-            } else {
-                Some(full_response)
-            },
-            tool_calls,
-            finish_reason: Some("stop".to_string()),
-        };
-
-        Ok(Response::new(McpResponse {
-            json_response: serde_json::to_string(&resp_obj).unwrap(),
-        }))
-    }
-
     async fn run_inference(
         &self,
         request: Request<InferenceRequest>,
     ) -> Result<Response<Self::RunInferenceStream>, Status> {
-        let req = request.into_inner();
-        println!("Received inference request: {:?}", req);
-
-        /* Check for Tool Calls (Simple Heuristic for now)
-        if req.prompt.to_lowercase().contains("list files") {
-            let output = async_stream::try_stream! {
-                yield InferenceResponse {
-                    token: "I noticed you want to list files. Activating agent...".to_string(),
-                    status: 0,
-                    error_message: "".to_string(),
-                    tool_call: None,
-                };
-
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-                 yield InferenceResponse {
-                    token: "".to_string(),
-                    status: 3, // TOOL_CALL
-                    error_message: "".to_string(),
-                    tool_call: Some(ToolCall {
-                        index: 0,
-                        id: format!("call_{}", uuid::Uuid::new_v4().simple()),
-                        r#type: "function".to_string(),
-                        function_name: "list_files".to_string(),
-                        arguments_json: "{}".to_string(),
-                    }),
-                };
-            };
-            return Ok(Response::new(Box::pin(output)));
+        let request = request.into_inner();
+        if !request.model_name.is_empty() && request.model_name != self.model_name {
+            return Err(Status::invalid_argument(format!(
+                "This node serves '{}', not '{}'",
+                self.model_name, request.model_name
+            )));
         }
-        */
-
-        // Real Inference via Candle
-        let engine_clone = self.engine.clone();
-        let max_tokens = req.max_tokens as usize;
-        let temperature = req.temperature;
-
-        // Check if the prompt is actually a JSON-serialized list of messages
-        let messages_opt: Option<Vec<indigo_common::ChatMessage>> =
-            serde_json::from_str(&req.prompt).ok();
-
-        // Check for image data
-        let image_data = if !req.image_data.is_empty() {
-            Some(req.image_data)
-        } else {
-            None
-        };
-        
-        let stop_tokens = if !req.stop.is_empty() {
-            Some(req.stop)
-        } else {
-            None
-        };
-
-        let output = async_stream::try_stream! {
-            let mut rx = InferenceEngine::generate_stream(engine_clone, req.prompt, messages_opt, None, max_tokens, temperature, image_data, stop_tokens);
-
+        self.engine
+            .validate_request(&request)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let permit = self
+            .engine
+            .try_acquire()
+            .map_err(|error| Status::resource_exhausted(error.to_string()))?;
+        let engine = self.engine.clone();
+        let output = async_stream::stream! {
+            let _permit = permit;
+            let mut rx = engine.generate_stream(request);
+            let mut finish_reason = String::new();
             while let Some(result) = rx.recv().await {
                 match result {
-                    Ok(token) => {
-                         yield InferenceResponse {
-                            token,
-                            status: 0, // STREAMING
-                            error_message: "".to_string(),
-                            tool_call: None,
-                        };
-                    }
-                    Err(e) => {
-                         yield InferenceResponse {
-                            token: "".to_string(),
-                            status: 2, // ERROR
-                            error_message: e.to_string(),
-                            tool_call: None,
-                        };
-                        break;
+                    Ok(event) => {
+                        if !event.finish_reason.is_empty() { finish_reason.clone_from(&event.finish_reason); }
+                        if !event.token.is_empty() || !event.chat_response_json.is_empty() { yield Ok(generation_response(event)); }
+                    },
+                    Err(error) => {
+                        if let Some(status) = backend_http_status(&error) { yield Err(status); }
+                        else { yield Ok(error_response(error)); }
+                        return;
                     }
                 }
             }
-
-            // Final success message
-            yield InferenceResponse {
-                token: "".to_string(),
-                status: 1, // SUCCESS
-                error_message: "".to_string(),
-                tool_call: None,
-            };
+            yield Ok(success_response(finish_reason));
         };
-
         Ok(Response::new(Box::pin(output)))
     }
 
+    async fn ping(&self, _: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+        Ok(Response::new(PingResponse {
+            active: self.engine.ready().await,
+        }))
+    }
     async fn register_node(
         &self,
-        _request: Request<NodeRegistration>,
+        _: Request<NodeRegistration>,
     ) -> Result<Response<RegistrationResponse>, Status> {
-        Err(Status::unimplemented("Node does not accept registration"))
+        Err(Status::unimplemented("Register nodes with the hub"))
     }
-
-    async fn ping(&self, _request: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
-        Ok(Response::new(PingResponse { active: true }))
-    }
-
-    async fn execute_tool(
-        &self,
-        request: Request<ToolExecutionRequest>,
-    ) -> Result<Response<ToolExecutionResponse>, Status> {
-        let req = request.into_inner();
-        println!(
-            "Node received tool execution: {} with args: {}",
-            req.tool_name, req.arguments_json
-        );
-
-        let args: serde_json::Value = serde_json::from_str(&req.arguments_json).unwrap_or_default();
-
-        let result = match req.tool_name.as_str() {
-            "bash" | "run_shell" => {
-                let cmd = args
-                    .get("command")
-                    .or_else(|| args.get("cmd"))
-                    .or_else(|| args.get("input"))
-                    .and_then(|v| v.as_str());
-                if let Some(cmd) = cmd {
-                    #[cfg(target_os = "windows")]
-                    let output = std::process::Command::new("cmd")
-                        .arg("/C")
-                        .arg(cmd)
-                        .output();
-                    #[cfg(not(target_os = "windows"))]
-                    let output = std::process::Command::new("bash")
-                        .arg("-c")
-                        .arg(cmd)
-                        .output();
-
-                    match output {
-                        Ok(o) => {
-                            let stdout = String::from_utf8_lossy(&o.stdout);
-                            let stderr = String::from_utf8_lossy(&o.stderr);
-                            format!("Output:\n{}\nErrors:\n{}", stdout, stderr)
-                        }
-                        Err(e) => format!("Failed to execute command: {}", e),
-                    }
-                } else {
-                    "Missing 'command' argument".to_string()
-                }
-            }
-            "read" | "read_file" => {
-                if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
-                    match std::fs::read_to_string(path) {
-                        Ok(content) => content,
-                        Err(e) => format!("Error reading file {}: {}", path, e),
-                    }
-                } else {
-                    "Missing 'path' argument".to_string()
-                }
-            }
-            "glob" | "list_files" => {
-                let input = args
-                    .get("pattern")
-                    .or_else(|| args.get("path"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("*");
-                // If input is a directory path, expand to glob its contents
-                let pattern = if std::path::Path::new(input).is_dir() {
-                    if input.ends_with('/') || input.ends_with('\\') {
-                        format!("{}*", input)
-                    } else {
-                        format!("{}/*", input)
-                    }
-                } else {
-                    input.to_string()
-                };
-                match glob(&pattern) {
-                    Ok(paths) => {
-                        let names: Vec<String> = paths
-                            .filter_map(|entry| entry.ok().map(|p| p.display().to_string()))
-                            .collect();
-                        if names.is_empty() {
-                            "No files found".to_string()
-                        } else {
-                            names.join("\n")
-                        }
-                    }
-                    Err(e) => format!("Error globbing pattern {}: {}", pattern, e),
-                }
-            }
-            "grep" => {
-                let pattern_str = args.get("pattern").and_then(|v| v.as_str());
-                let include = args
-                    .get("include")
-                    .or_else(|| args.get("path"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("*");
-
-                if let Some(p_str) = pattern_str {
-                    match Regex::new(p_str) {
-                        Ok(re) => {
-                            let mut matches = Vec::new();
-                            match glob(include) {
-                                Ok(paths) => {
-                                    for entry in paths.filter_map(Result::ok) {
-                                        if entry.is_file() {
-                                            if let Ok(content) = std::fs::read_to_string(&entry) {
-                                                for (i, line) in content.lines().enumerate() {
-                                                    if re.is_match(line) {
-                                                        matches.push(format!(
-                                                            "{}:{}: {}",
-                                                            entry.display(),
-                                                            i + 1,
-                                                            line
-                                                        ));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if matches.is_empty() {
-                                        "No matches found".to_string()
-                                    } else {
-                                        matches.join("\n")
-                                    }
-                                }
-                                Err(e) => format!("Glob error: {}", e),
-                            }
-                        }
-                        Err(e) => format!("Invalid regex: {}", e),
-                    }
-                } else {
-                    "Missing 'pattern' argument".to_string()
-                }
-            }
-            "write_file" => {
-                let path = args.get("path").and_then(|v| v.as_str());
-                let content = args.get("content").and_then(|v| v.as_str());
-
-                if let (Some(path), Some(content)) = (path, content) {
-                    match std::fs::write(path, content) {
-                        Ok(_) => format!("Successfully wrote to file: {}", path),
-                        Err(e) => format!("Error writing to file {}: {}", path, e),
-                    }
-                } else {
-                    "Missing 'path' or 'content' argument for write_file".to_string()
-                }
-            }
-            _ => format!("Unknown tool: {}", req.tool_name),
-        };
-
-        let is_error = result.starts_with("Error")
-            || result.starts_with("Missing")
-            || result.starts_with("Failed")
-            || result.starts_with("Invalid");
-        let error_msg = if is_error {
-            result.clone()
-        } else {
-            String::new()
-        };
-
-        Ok(Response::new(ToolExecutionResponse {
-            result,
-            error: error_msg,
-            success: !is_error,
-        }))
-    }
-
     async fn get_node_tools(
         &self,
-        _request: Request<NodeToolsRequest>,
+        _: Request<NodeToolsRequest>,
     ) -> Result<Response<NodeToolsResponse>, Status> {
-        let mut tools = vec![
-            ToolDefinition {
-                name: "bash".to_string(),
-                description: "Execute a shell command".to_string(),
-                parameters_schema: r#"{"type": "object", "properties": {"command": {"type": "string", "description": "Shell command to execute"}}, "required": ["command"]}"#.to_string(),
-                required: "[\"command\"]".to_string(),
-                id: "bash".to_string(),
-                r#type: ToolType::Native as i32,
-                config: None,
-                permissions: vec![],
-                node_compatible: true,
-                created_at: "".to_string(),
-                updated_at: "".to_string(),
-            },
-        ToolDefinition {
-                name: "grep".to_string(),
-                description: "Search for a regex pattern in files".to_string(),
-                parameters_schema: r#"{"type": "object", "properties": {"pattern": {"type": "string", "description": "Regex pattern"}, "include": {"type": "string", "description": "Glob pattern for files to include"}}, "required": ["pattern"]}"#.to_string(),
-                required: "[\"pattern\"]".to_string(),
-                id: "grep".to_string(),
-                r#type: ToolType::Native as i32,
-                config: Some(ToolConfig {
-                    config: Some(indigo_common::inference::tool_config::Config::Native(NativeConfig {
-                        name: "grep".to_string(),
-                    })),
-                }),
-                permissions: vec![],
-                node_compatible: true,
-                created_at: "".to_string(),
-                updated_at: "".to_string(),
-            },
-            ToolDefinition {
-                name: "glob".to_string(),
-                description: "List files matching a glob pattern".to_string(),
-                parameters_schema: r#"{"type": "object", "properties": {"pattern": {"type": "string", "description": "Glob pattern (default: *)"}}, "required": ["pattern"]}"#.to_string(),
-                required: "[\"pattern\"]".to_string(),
-                id: "glob".to_string(),
-                r#type: ToolType::Native as i32,
-                config: None,
-                permissions: vec![],
-                node_compatible: true,
-                created_at: "".to_string(),
-                updated_at: "".to_string(),
-            },
-            ToolDefinition {
-                name: "grep".to_string(),
-                description: "Search for a regex pattern in files".to_string(),
-                parameters_schema: r#"{"type": "object", "properties": {"pattern": {"type": "string", "description": "Regex pattern"}, "include": {"type": "string", "description": "Glob pattern for files to include"}}, "required": ["pattern"]}"#.to_string(),
-                required: "[\"pattern\"]".to_string(),
-                id: "grep".to_string(),
-                r#type: ToolType::Native as i32,
-                config: None,
-                permissions: vec![],
-                node_compatible: true,
-                created_at: "".to_string(),
-                updated_at: "".to_string(),
-            },
-            ToolDefinition {
-                name: "write_file".to_string(),
-                description: "Write content to a file".to_string(),
-                parameters_schema: r#"{"type": "object", "properties": {"path": {"type": "string", "description": "File path"}, "content": {"type": "string", "description": "Content to write"}}, "required": ["path", "content"]}"#.to_string(),
-                required: "[\"path\", \"content\"]".to_string(),
-                id: "write_file".to_string(),
-                r#type: ToolType::Native as i32,
-                config: None,
-                permissions: vec![],
-                node_compatible: true,
-                created_at: "".to_string(),
-                updated_at: "".to_string(),
-            },
-        ];
-        
-        // Add registered tools
-        {
-            let registered = self.tools.lock().unwrap();
-            for tool in registered.values() {
-                tools.push(tool.clone());
-            }
-        }
-
-        // Get node info from args or defaults
-        let model_name = std::env::var("MODEL_NAME").unwrap_or_else(|_| "unknown".to_string());
-        let node_id = std::env::var("NODE_ID").unwrap_or_else(|_| "unknown".to_string());
-
         Ok(Response::new(NodeToolsResponse {
-            tools,
-            node_id,
-            model_name,
+            tools: vec![],
+            node_id: self.node_id.clone(),
+            model_name: self.model_name.clone(),
         }))
+    }
+    async fn list_tools(
+        &self,
+        _: Request<ToolListRequest>,
+    ) -> Result<Response<ToolListResponse>, Status> {
+        Ok(Response::new(ToolListResponse { tools: vec![] }))
+    }
+    async fn register_tool(
+        &self,
+        _: Request<ToolRegistryRequest>,
+    ) -> Result<Response<ToolRegistryResponse>, Status> {
+        Err(harness_owned())
+    }
+    async fn unregister_tool(
+        &self,
+        _: Request<ToolUnregisterRequest>,
+    ) -> Result<Response<ToolRegistryResponse>, Status> {
+        Err(harness_owned())
+    }
+    async fn update_tool(
+        &self,
+        _: Request<ToolUpdateRequest>,
+    ) -> Result<Response<ToolRegistryResponse>, Status> {
+        Err(harness_owned())
+    }
+    async fn execute_tool(
+        &self,
+        _: Request<ToolExecutionRequest>,
+    ) -> Result<Response<ToolExecutionResponse>, Status> {
+        Err(harness_owned())
+    }
+    async fn execute_mcp_tool(
+        &self,
+        _: Request<McpToolExecutionRequest>,
+    ) -> Result<Response<McpToolExecutionResponse>, Status> {
+        Err(harness_owned())
+    }
+    async fn handle_mcp(&self, _: Request<McpRequest>) -> Result<Response<McpResponse>, Status> {
+        Err(Status::unimplemented(
+            "Use the hub's /v1/chat/completions endpoint from your MCP-enabled harness",
+        ))
     }
 }
 
-async fn run_stdio_mode_async(
-    engine: Arc<Mutex<InferenceEngine>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    eprintln!("Starting Sidecar (Async Stdio Mode)...");
+async fn run_stdio(engine: Arc<InferenceEngine>) -> Result<()> {
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
-
-    eprintln!("Sidecar is ready and listening for requests on Stdin.");
-
+    eprintln!("Indigo node ready for length-prefixed protobuf on stdin");
     loop {
-        let mut len_buf = [0u8; 4];
-        if stdin.read_exact(&mut len_buf).await.is_err() {
-            eprintln!("Sidecar Stdin closed. Exiting.");
-            break;
+        let mut prefix = [0; 4];
+        match stdin.read_exact(&mut prefix).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error.into()),
         }
-        let len = u32::from_be_bytes(len_buf) as usize;
-
-        let mut msg_buf = vec![0u8; len];
-        if stdin.read_exact(&mut msg_buf).await.is_err() {
-            eprintln!("Sidecar failed to read message body. Exiting.");
-            break;
+        let length = u32::from_be_bytes(prefix) as usize;
+        if length == 0 || length > MAX_REQUEST_BYTES {
+            bail!("Invalid stdin frame length {length}; maximum is 16 MiB");
         }
-
-        eprintln!("Sidecar received request ({} bytes). Processing...", len);
-
-        let req = InferenceRequest::decode(Cursor::new(msg_buf))?;
-
-        let engine_clone = engine.clone();
-        let max_tokens = req.max_tokens as usize;
-        let temperature = req.temperature;
-
-        let messages_opt: Option<Vec<indigo_common::ChatMessage>> =
-            serde_json::from_str(&req.prompt).ok();
-
-        let image_data = if !req.image_data.is_empty() {
-            Some(req.image_data)
-        } else {
-            None
-        };
-        
-        let stop_tokens = if !req.stop.is_empty() {
-            Some(req.stop)
-        } else {
-            None
-        };
-
-        let mut internal_rx = InferenceEngine::generate_stream(
-            engine_clone,
-            req.prompt,
-            messages_opt,
-            None,
-            max_tokens,
-            temperature,
-            image_data,
-            stop_tokens,
-        );
-
-        while let Some(result) = internal_rx.recv().await {
-            let resp = match result {
-                Ok(token) => InferenceResponse {
-                    token,
-                    status: 0, // STREAMING
-                    error_message: "".to_string(),
-                    tool_call: None,
-                },
-                Err(e) => InferenceResponse {
-                    token: "".to_string(),
-                    status: 2, // ERROR
-                    error_message: e.to_string(),
-                    tool_call: None,
-                },
+        let mut bytes = vec![0; length];
+        stdin.read_exact(&mut bytes).await?;
+        let request = InferenceRequest::decode(bytes.as_slice())?;
+        if let Err(error) = engine.validate_request(&request) {
+            write_frame(&mut stdout, error_response(error)).await?;
+            continue;
+        }
+        let _permit = engine.try_acquire()?;
+        let mut rx = engine.generate_stream(request);
+        let mut failed = false;
+        let mut finish_reason = String::new();
+        while let Some(result) = rx.recv().await {
+            let response = match result {
+                Ok(event) => {
+                    if !event.finish_reason.is_empty() {
+                        finish_reason.clone_from(&event.finish_reason);
+                    }
+                    if event.token.is_empty() && event.chat_response_json.is_empty() {
+                        continue;
+                    }
+                    generation_response(event)
+                }
+                Err(error) => {
+                    failed = true;
+                    error_response(error)
+                }
             };
-
-            let resp_bytes = resp.encode_to_vec();
-            let resp_len = (resp_bytes.len() as u32).to_be_bytes();
-
-            stdout.write_all(&resp_len).await?;
-            stdout.write_all(&resp_bytes).await?;
-            stdout.flush().await?;
+            write_frame(&mut stdout, response).await?;
+            if failed {
+                break;
+            }
         }
-
-        // Final success
-        let final_resp = InferenceResponse {
-            token: "".to_string(),
-            status: 1, // SUCCESS
-            error_message: "".to_string(),
-            tool_call: None,
-        };
-        let fb = final_resp.encode_to_vec();
-        let fl = (fb.len() as u32).to_be_bytes();
-        stdout.write_all(&fl).await?;
-        stdout.write_all(&fb).await?;
-        stdout.flush().await?;
+        if !failed {
+            write_frame(&mut stdout, success_response(finish_reason)).await?;
+        }
     }
+}
 
+async fn write_frame(stdout: &mut tokio::io::Stdout, response: InferenceResponse) -> Result<()> {
+    let bytes = response.encode_to_vec();
+    stdout
+        .write_all(&u32::try_from(bytes.len())?.to_be_bytes())
+        .await?;
+    stdout.write_all(&bytes).await?;
+    stdout.flush().await?;
     Ok(())
+}
+
+fn host_authority(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+async fn start_llama_server(args: &Args) -> Result<(Child, String)> {
+    let path = args
+        .llama_server
+        .as_ref()
+        .context("Missing llama-server path")?;
+    let port = args
+        .backend_port
+        .or_else(|| args.port.checked_add(200))
+        .context("Choose --backend-port when gRPC port exceeds 65335")?;
+    if port == 0
+        || port == args.port
+        || Some(port) == args.http_port
+        || args.http_port.is_none() && Some(port) == args.port.checked_add(100)
+    {
+        bail!("Backend port must be nonzero and distinct from the node ports");
+    }
+    // Refuse an occupied port before launch: otherwise an unrelated server's
+    // health response could be mistaken for this owned child's readiness.
+    let port_probe = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| {
+            format!("Managed backend port {port} is already in use; choose --backend-port")
+        })?;
+    drop(port_probe);
+    let mut command = Command::new(path);
+    command.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "--ctx-size",
+        &args.n_ctx.to_string(),
+        "--batch-size",
+        &args.n_batch.to_string(),
+        "--gpu-layers",
+        &args.gpu_layers.to_string(),
+        "--parallel",
+        &args.max_concurrent.to_string(),
+        "--jinja",
+    ]);
+    if let Some(repo) = &args.model_repo {
+        command.args(["--hf-repo", repo]);
+        if let Some(file) = &args.model_file {
+            command.args(["--hf-file", file]);
+        }
+    } else if let Some(file) = &args.model_file {
+        command.args(["--model", file]);
+    } else {
+        bail!("Managed llama-server requires --model-file or --model-repo");
+    }
+    if let Some(model) = &args.backend_model {
+        command.args(["--alias", model]);
+    }
+    if let Some(projector) = &args.mmproj {
+        command.arg("--mmproj").arg(projector);
+    }
+    if let Some(threads) = args.threads {
+        command.args(["--threads", &threads.to_string()]);
+    }
+    if let Some(peers) = &args.rpc_servers {
+        if peers.trim().is_empty() || peers.split(',').any(|p| p.trim().is_empty()) {
+            bail!("--rpc-servers must contain host:port peers");
+        }
+        command.args(["--rpc", peers]);
+    }
+    // Keep stdout exclusively for legacy protobuf frames when --stdio is used.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = command.spawn().with_context(|| format!("Cannot launch llama-server '{}'; install a current upstream binary with the GPU backend you need", path.display()))?;
+    if let Some(mut output) = child.stdout.take() {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut output, &mut tokio::io::stderr()).await;
+        });
+    }
+    let url = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(args.startup_timeout);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("llama-server exited during model loading ({status}); inspect the backend logs above");
+        }
+        if let Ok(response) = client.get(format!("{url}/health")).send().await {
+            if response.status().is_success() {
+                return Ok((child, url));
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            child.kill().await?;
+            bail!("llama-server did not become ready in {} seconds; inspect logs or increase --startup-timeout", args.startup_timeout);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
+    // Install SIGTERM before spawning a backend, including while a model is loading.
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        #[cfg(unix)]
+        {
+            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    })
+}
+
+async fn shutdown_changed(mut shutdown: watch::Receiver<bool>) {
+    let _ = shutdown.changed().await;
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<()> {
     let args = Args::parse();
-
-    let mut model_repo = args.model_repo;
-    let model_file = args.model_file;
-
-    if model_repo.is_none() && model_file == "Phi-3-mini-4k-instruct-q4.gguf" {
-        // println!("No args provided. Defaulting to Microsoft Phi-3 (HF).");
-        model_repo = Some("microsoft/Phi-3-mini-4k-instruct-gguf".to_string());
+    let shutdown = shutdown_signal()?;
+    tokio::pin!(shutdown);
+    if args.n_batch > args.n_ctx {
+        bail!("--n-batch cannot exceed --n-ctx");
     }
-
-    // 0. Initialize Inference Engine
-    let engine = match InferenceEngine::new(
-        model_repo.clone(),
-        model_file.clone(),
-        Some("./models".to_string()),
-        args.gpu_layers,
-        args.mmproj,
-        args.n_ctx,
-        args.n_batch,
-    ) {
-        Ok(e) => Arc::new(Mutex::new(e)),
-        Err(e) => {
-            eprintln!("Failed to load model: {}", e);
-            return Err(e.into());
-        }
+    let mut backend_child = None;
+    let backend_url = if args.llama_server.is_some() {
+        let (child, url) = tokio::select! {
+            result = start_llama_server(&args) => result?,
+            _ = &mut shutdown => return Ok(()),
+        };
+        backend_child = Some(child);
+        Some(url)
+    } else {
+        args.backend_url.clone()
     };
-
+    let engine = tokio::select! {
+        result = async { Ok::<_, anyhow::Error>(if let Some(url) = backend_url {
+        InferenceEngine::openai(
+            &url,
+            args.backend_model.clone(),
+            args.max_concurrent as usize,
+        )
+        .await?
+    } else {
+        #[cfg(feature = "embedded")]
+        {
+            InferenceEngine::embedded(llm::embedded::Options {
+                model_repo: args.model_repo.clone(),
+                model_file: args
+                    .model_file
+                    .clone()
+                    .context("Choose --model-file, --backend-url, or --llama-server")?,
+                cache_dir: args.model_cache.clone(),
+                gpu_layers: args.gpu_layers,
+                n_ctx: args.n_ctx,
+                n_batch: args.n_batch,
+                threads: args.threads,
+            })
+            .await?
+        }
+        #[cfg(not(feature = "embedded"))]
+        {
+            bail!("This proxy-only node requires --backend-url or --llama-server. Build with the embedded feature to load GGUF directly.");
+        }
+    }) } => result?,
+        _ = &mut shutdown => {
+            if let Some(child) = &mut backend_child { let _ = child.kill().await; }
+            return Ok(());
+        },
+    };
+    let engine = Arc::new(engine);
     if args.stdio {
-        return run_stdio_mode_async(engine).await;
+        tokio::select! { result = run_stdio(engine) => result?, _ = &mut shutdown => {} }
+        if let Some(child) = &mut backend_child {
+            let _ = child.kill().await;
+        }
+        return Ok(());
     }
-
-    let hub_ip = args.set_hub_ip;
-    let node_ip = args.set_node_ip;
-    let advertise_ip = args.advertise_ip.unwrap_or(node_ip.clone());
-    let port = args.port;
-    let node_id = args.node_id;
-    let addr = format!("{}:{}", node_ip, port).parse()?;
-    let hub_address_format = format!("http://{}:3002", hub_ip);
-    let hub_address = hub_address_format;
-
-    // 1. Register with the Hub (Heartbeat Loop)
-    println!("Connecting to Hub at {}...", hub_address);
-    let register_model_name = model_repo.clone().unwrap_or(model_file.clone());
-    let node_id_hb = node_id.clone();
-
-    tokio::spawn(async move {
-        let node_id = node_id_hb;
+    let http_port = args
+        .http_port
+        .or_else(|| args.port.checked_add(100))
+        .context("Choose --http-port when gRPC port exceeds 65435")?;
+    if http_port == 0 || http_port == args.port {
+        bail!("HTTP port must be nonzero and distinct from the gRPC port");
+    }
+    let advertise_ip = args
+        .advertise_ip
+        .clone()
+        .unwrap_or_else(|| args.set_node_ip.to_string());
+    if advertise_ip
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified())
+    {
+        bail!("Wildcard binds require --advertise-ip with an address the hub can reach");
+    }
+    let address = format!("http://{}", host_authority(&advertise_ip, args.port));
+    let advertised = reqwest::Url::parse(&address).context("Invalid advertised address")?;
+    if advertised.host_str().is_none()
+        || !advertised.username().is_empty()
+        || advertised.password().is_some()
+        || advertised.path() != "/"
+        || advertised.query().is_some()
+        || advertised.fragment().is_some()
+    {
+        bail!("--advertise-ip must be a hostname or IP address");
+    }
+    let hub_url = args
+        .hub_url
+        .clone()
+        .unwrap_or_else(|| format!("http://{}", host_authority(&args.set_hub_ip, 3002)));
+    let hub_endpoint = Endpoint::from_shared(hub_url.clone())?
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(5));
+    let node_id = args.node_id.clone().unwrap_or_else(|| {
+        format!(
+            "{}-{}",
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "node".to_string()),
+            args.port
+        )
+    });
+    if node_id.trim().is_empty() {
+        bail!("--node-id must not be empty");
+    }
+    let model_name = args
+        .model_name
+        .clone()
+        .unwrap_or_else(|| engine.model_name.clone());
+    let service = MyInferenceService {
+        engine: engine.clone(),
+        node_id: node_id.clone(),
+        model_name: model_name.clone(),
+    };
+    // Bind both transports before advertising a reachable node to the hub.
+    let grpc_listener =
+        tokio::net::TcpListener::bind(SocketAddr::new(args.set_node_ip, args.port)).await?;
+    let http_listener =
+        tokio::net::TcpListener::bind(SocketAddr::new(args.set_node_ip, http_port)).await?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let registration = NodeRegistration {
+        node_id,
+        address,
+        port: u32::from(args.port),
+        model_name,
+        protocol_version: 2,
+        backend: engine.backend_name().to_string(),
+        runtime_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let heartbeat_engine = engine.clone();
+    let mut heartbeat_shutdown = shutdown_rx.clone();
+    let heartbeat = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            match InferenceServiceClient::connect(hub_address.clone()).await {
-                Ok(mut client) => {
-                    let req = tonic::Request::new(NodeRegistration {
-                        node_id: node_id.clone(),
-                        address: format!("http://{}:{}", advertise_ip, port),
-                        port: port as u32,
-                        model_name: register_model_name.clone(),
-                    });
-
-                    match client.register_node(req).await {
-                        Ok(_) => {}
-                        Err(e) => {
-                            eprintln!("Failed to register/heartbeat: {}. Hub might be down.", e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Failed to connect to Hub: {}. Retrying in 10s...", e);
-                }
+            tokio::select! { _ = heartbeat_shutdown.changed() => break, _ = interval.tick() => {} }
+            if !heartbeat_engine.ready().await {
+                eprintln!("Backend unavailable; skipping hub heartbeat");
+                continue;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            match hub_endpoint.connect().await {
+                Ok(channel) => match InferenceServiceClient::new(channel)
+                    .register_node(registration.clone())
+                    .await
+                {
+                    Ok(response) if response.get_ref().success => {}
+                    Ok(response) => eprintln!(
+                        "Hub rejected node registration: {}",
+                        response.get_ref().message
+                    ),
+                    Err(error) => eprintln!("Hub registration failed: {error}"),
+                },
+                Err(error) => eprintln!("Cannot reach hub {hub_url}: {error}; retrying in 15s"),
+            }
         }
     });
-
-    // 2. Start the Inference Server
-    let inference_service = MyInferenceService { 
-        engine,
-        tools: Arc::new(Mutex::new(HashMap::new())),
-    };
-    println!("Indigo Node listening on {}", addr);
-
-    let http_addr = format!("{}:{}", node_ip, port + 100); // HTTP on port+100
-    let http_addr_parsed: std::net::SocketAddr = http_addr.parse()?;
-
-    let node_info = NodeInfo {
-        node_id: node_id.clone(),
-        model_name: model_repo.clone().unwrap_or(model_file.clone()),
-        http_port: port + 100,
-    };
-
-    // Start gRPC server
-    let grpc_server = Server::builder()
-        .add_service(InferenceServiceServer::new(inference_service))
-        .serve(addr);
-
-    // Start HTTP server for tool endpoints
+    eprintln!(
+        "Indigo node ready: gRPC {}, health {}, model {}, backend {}",
+        grpc_listener.local_addr()?,
+        http_listener.local_addr()?,
+        service.model_name,
+        engine.backend_name()
+    );
     let app = Router::new()
-        .route("/v1/tools", get(list_node_tools))
-        .route("/health", get(node_health))
-        .with_state(node_info);
-
-    let listener = tokio::net::TcpListener::bind(&http_addr_parsed).await?;
-    println!("Node HTTP API listening on {} for tools", http_addr_parsed);
-
-    // Run both servers
-    tokio::try_join!(
-        async move {
-            grpc_server
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+        .route("/health", get(health))
+        .route("/ready", get(readiness))
+        .route("/v1/tools", get(|| async { Json(json!([])) }))
+        .with_state(service.clone());
+    let grpc = Server::builder()
+        .add_service(
+            InferenceServiceServer::new(service)
+                .max_decoding_message_size(64 * 1024 * 1024)
+                .max_encoding_message_size(64 * 1024 * 1024),
+        )
+        .serve_with_incoming_shutdown(
+            TcpListenerStream::new(grpc_listener),
+            shutdown_changed(shutdown_rx.clone()),
+        );
+    let http =
+        axum::serve(http_listener, app).with_graceful_shutdown(shutdown_changed(shutdown_rx));
+    let servers = async {
+        tokio::try_join!(async { grpc.await.map_err(anyhow::Error::from) }, async {
+            http.await.map_err(anyhow::Error::from)
+        })?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::pin!(servers);
+    let result = tokio::select! {
+        result = &mut servers => result,
+        _ = &mut shutdown => {
+            // Stop the GPU process before draining streams so supervisor deadlines
+            // cannot terminate the wrapper while leaving its backend running.
+            if let Some(child) = &mut backend_child { let _ = child.kill().await; }
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(Duration::from_secs(5), &mut servers).await.unwrap_or(Ok(()))
         },
-        async move {
-            axum::serve(listener, app)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+        result = async { if let Some(child) = &mut backend_child { child.wait().await } else { std::future::pending().await } } => {
+            let _ = shutdown_tx.send(true);
+            Err(anyhow::anyhow!("Managed llama-server exited: {:?}", result?))
+        },
+    };
+    let _ = shutdown_tx.send(true);
+    heartbeat.abort();
+    if let Some(child) = &mut backend_child {
+        let _ = child.kill().await;
+    }
+    result
+}
+
+async fn health(State(service): State<MyInferenceService>) -> Json<serde_json::Value> {
+    Json(
+        json!({"status":"online", "node_id": service.node_id, "model_name": service.model_name,
+        "backend": service.engine.backend_name(), "active_requests": service.engine.active_requests(), "capacity": service.engine.capacity()}),
+    )
+}
+async fn readiness(
+    State(service): State<MyInferenceService>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let ready = service.engine.ready().await;
+    (
+        if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(json!({"ready":ready,"node_id":service.node_id})),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ipv6_authorities_are_bracketed() {
+        assert_eq!(host_authority("::1", 3002), "[::1]:3002");
+        assert_eq!(host_authority("[::1]", 3002), "[::1]:3002");
+        assert_eq!(host_authority("gpu.local", 50050), "gpu.local:50050");
+    }
+    #[test]
+    fn backend_arguments_reject_conflicting_and_incomplete_modes() {
+        assert!(Args::try_parse_from([
+            "node",
+            "--backend-url",
+            "http://localhost:8080",
+            "--llama-server",
+            "llama-server"
+        ])
+        .is_err());
+        assert!(Args::try_parse_from(["node", "--rpc-servers", "localhost:50052"]).is_err());
+        assert!(Args::try_parse_from(["node", "--port", "0"]).is_err());
+    }
+
+    #[test]
+    fn backend_http_errors_keep_client_and_retry_statuses() {
+        for (status, expected) in [
+            (400, tonic::Code::InvalidArgument),
+            (404, tonic::Code::NotFound),
+            (429, tonic::Code::ResourceExhausted),
+            (503, tonic::Code::Unavailable),
+        ] {
+            let error: anyhow::Error = llm::BackendHttpError {
+                status,
+                message: "detail".to_string(),
+            }
+            .into();
+            assert_eq!(backend_http_status(&error).unwrap().code(), expected);
         }
-    )?;
-
-    Ok(())
-}
-
-#[derive(Debug, Clone)]
-struct NodeInfo {
-    node_id: String,
-    model_name: String,
-    #[allow(dead_code)]
-    http_port: u16,
-}
-
-#[derive(Serialize)]
-struct HealthResponse {
-    status: String,
-    node_id: String,
-    model_name: String,
-}
-
-async fn list_node_tools(State(_node_info): State<NodeInfo>) -> Json<serde_json::Value> {
-    let tools = serde_json::json!([
-        {
-            "name": "list_files",
-            "description": "List files in a directory",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Directory path (default: .)"}
-                }
-            }
-        },
-        {
-            "name": "read_file",
-            "description": "Read content from a file",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path"}
-                },
-                "required": ["path"]
-            }
-        },
-        {
-            "name": "write_file",
-            "description": "Write content to a file",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "File path"},
-                    "content": {"type": "string", "description": "Content to write"}
-                },
-                "required": ["path", "content"]
-            }
-        },
-        {
-            "name": "run_shell",
-            "description": "Execute a shell command",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Shell command to execute"}
-                },
-                "required": ["command"]
-            }
-        }
-    ]);
-    Json(tools)
-}
-
-async fn node_health(State(node_info): State<NodeInfo>) -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "online".to_string(),
-        node_id: node_info.node_id,
-        model_name: node_info.model_name,
-    })
+    }
 }

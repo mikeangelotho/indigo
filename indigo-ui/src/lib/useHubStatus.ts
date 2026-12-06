@@ -1,41 +1,42 @@
-import { createSignal, createEffect } from "solid-js";
+import { createSignal, createEffect, onCleanup } from "solid-js";
 import { settingsStore } from "./settingsStore";
-
-// Helper function to check if a hub is responsive
-async function checkHubAvailability(url: string): Promise<boolean> {
-  try {
-    const response = await fetch(`${url}/nodes`, {
-      method: 'GET',
-      signal: AbortSignal.timeout(2000) // 2 second timeout
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
 
 export function useHubStatus() {
   const [isHubOnline, setIsHubOnline] = createSignal<boolean | null>(null);
   const [checkingHub, setCheckingHub] = createSignal(false);
-
+  let generation = 0;
+  let controller: AbortController | undefined;
   const checkHubStatus = async () => {
+    const run = ++generation;
+    controller?.abort();
+    const activeController = new AbortController();
+    controller = activeController;
+    const timeout = setTimeout(() => activeController.abort(), 4000);
     setCheckingHub(true);
     try {
-      const status = await checkHubAvailability(settingsStore.activeHub);
-      setIsHubOnline(status);
+      const response = await fetch(`${settingsStore.activeHub}/health`, {
+        signal: activeController.signal,
+      });
+      if (run === generation) setIsHubOnline(response.ok);
     } catch {
-      setIsHubOnline(false);
+      if (run === generation) setIsHubOnline(false);
     } finally {
-      setCheckingHub(false);
+      clearTimeout(timeout);
+      if (run === generation) setCheckingHub(false);
     }
   };
-
-  // Check status when hub changes
   createEffect(() => {
-    if (settingsStore.activeHub) {
-      checkHubStatus();
-    }
+    settingsStore.activeHub;
+    setIsHubOnline(null);
+    void checkHubStatus();
+    const interval = setInterval(() => {
+      if (!document.hidden) void checkHubStatus();
+    }, 15000);
+    onCleanup(() => {
+      clearInterval(interval);
+      controller?.abort();
+      generation++;
+    });
   });
-
   return { isHubOnline, checkingHub, checkHubStatus };
 }

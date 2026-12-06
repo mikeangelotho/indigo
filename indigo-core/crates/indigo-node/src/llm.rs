@@ -1,345 +1,701 @@
-use anyhow::{anyhow, Result};
-use hf_hub::{Repo, RepoType};
-use llama_cpp_2::context::params::LlamaContextParams;
-use llama_cpp_2::llama_backend::LlamaBackend;
-use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaModel, Special};
-use llama_cpp_2::sampling::LlamaSampler;
-use std::fmt;
-use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+//! Inference backends. Clients own their agent harnesses; Indigo transports inference.
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
+use indigo_common::inference::InferenceRequest;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
-use indigo_common::{ChatMessage, ToolDefinition};
+const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_OUTPUT_TOKENS: u32 = 131_072;
 
-pub struct InferenceEngine {
-    model: Arc<LlamaModel>,
-    backend: Arc<LlamaBackend>,
-    model_name: String,
-    _mmproj_path: Option<String>,
-    n_ctx: u32,
-    n_batch: u32,
+#[derive(Debug)]
+pub struct BackendHttpError {
+    pub status: u16,
+    pub message: String,
+}
+impl std::fmt::Display for BackendHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Backend HTTP {}: {}", self.status, self.message)
+    }
+}
+impl std::error::Error for BackendHttpError {}
+
+#[derive(Debug, Default)]
+pub struct GenerationEvent {
+    pub token: String,
+    pub chat_response_json: String,
+    pub finish_reason: String,
 }
 
-// FIX: Manual Debug implementation because LlamaModel doesn't support it
-impl fmt::Debug for InferenceEngine {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InferenceEngine")
-            .field("model_name", &self.model_name)
-            .field("n_ctx", &self.n_ctx)
-            .field("n_batch", &self.n_batch)
-            .finish()
-    }
+#[derive(Debug)]
+pub struct InferenceEngine {
+    backend: Backend,
+    pub model_name: String,
+    slots: Arc<Semaphore>,
+    capacity: usize,
+}
+
+#[derive(Debug)]
+enum Backend {
+    OpenAi(OpenAiBackend),
+    #[cfg(feature = "embedded")]
+    Embedded(embedded::EmbeddedBackend),
+}
+
+#[derive(Debug)]
+struct OpenAiBackend {
+    client: reqwest::Client,
+    base_url: reqwest::Url,
+    model: String,
+    api_key: Option<String>,
 }
 
 impl InferenceEngine {
-    pub fn new(
-        model_repo: Option<String>,
-        model_file: String,
-        custom_path: Option<String>,
-        n_gpu_layers: u32,
-        mmproj: Option<String>,
-        n_ctx: u32,
-        n_batch: u32,
-    ) -> Result<Self> {
-        let backend = Arc::new(LlamaBackend::init()?);
-        let model_params = LlamaModelParams::default().with_n_gpu_layers(n_gpu_layers);
-
-        let name_for_logic = model_repo.clone().unwrap_or(model_file.clone());
-
-        let model_path = if let Some(repo_name) = model_repo {
-            let mut builder = hf_hub::api::sync::ApiBuilder::new();
-            if let Some(path) = custom_path {
-                builder = builder.with_cache_dir(std::path::PathBuf::from(path));
-            }
-            let api = builder.build()?;
-            let repo = api.repo(Repo::new(repo_name, RepoType::Model));
-            repo.get(&model_file)?
+    pub async fn openai(base_url: &str, model: Option<String>, capacity: usize) -> Result<Self> {
+        let mut url = reqwest::Url::parse(base_url).context("Invalid backend URL")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("Backend URL must be an HTTP(S) API base URL without credentials, query or fragment");
+        }
+        let path = url.path().trim_end_matches('/');
+        let api_path = if path.ends_with("/v1") {
+            format!("{path}/")
         } else {
-            std::path::Path::new(&model_file).to_path_buf()
+            format!("{path}/v1/")
         };
-
-        let model = LlamaModel::load_from_file(&backend, &model_path, &model_params)
-            .map_err(|e| anyhow!("Failed to load model: {}", e))?;
-
+        url.set_path(&api_path);
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(120))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let api_key = std::env::var("INDIGO_BACKEND_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let mut backend = OpenAiBackend {
+            client,
+            base_url: url,
+            model: String::new(),
+            api_key,
+        };
+        let models = backend
+            .models()
+            .await
+            .context("Backend is not ready; check its URL and model loading logs")?;
+        backend.model = match model {
+            Some(model) if !model.trim().is_empty() => model,
+            _ => models
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|models| models.first())
+                .and_then(|m| m.get("id"))
+                .and_then(Value::as_str)
+                .context("Backend did not advertise a model; use --backend-model")?
+                .to_string(),
+        };
         Ok(Self {
-            model: Arc::new(model),
-            backend,
-            model_name: name_for_logic,
-            _mmproj_path: mmproj,
-            n_ctx,
-            n_batch,
+            model_name: backend.model.clone(),
+            backend: Backend::OpenAi(backend),
+            slots: Arc::new(Semaphore::new(capacity)),
+            capacity,
         })
     }
 
+    #[cfg(feature = "embedded")]
+    pub async fn embedded(options: embedded::Options) -> Result<Self> {
+        let model_name = if let Some(repo) = &options.model_repo {
+            format!("{repo}/{}", options.model_file)
+        } else {
+            std::path::Path::new(&options.model_file)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("Invalid GGUF filename")?
+                .to_string()
+        };
+        let backend = embedded::EmbeddedBackend::start(options).await?;
+        Ok(Self {
+            backend: Backend::Embedded(backend),
+            model_name,
+            slots: Arc::new(Semaphore::new(1)),
+            capacity: 1,
+        })
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            Backend::OpenAi(_) => "openai",
+            #[cfg(feature = "embedded")]
+            Backend::Embedded(_) => "llama.cpp",
+        }
+    }
+
+    pub fn active_requests(&self) -> usize {
+        self.capacity.saturating_sub(self.slots.available_permits())
+    }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn try_acquire(&self) -> Result<OwnedSemaphorePermit> {
+        self.slots.clone().try_acquire_owned().map_err(|_| {
+            anyhow!(
+                "Node is busy ({} inference slots); retry or route to another node",
+                self.capacity
+            )
+        })
+    }
+
+    pub async fn ready(&self) -> bool {
+        match &self.backend {
+            Backend::OpenAi(backend) => {
+                tokio::time::timeout(Duration::from_secs(3), backend.models())
+                    .await
+                    .is_ok_and(|result| result.is_ok())
+            }
+            #[cfg(feature = "embedded")]
+            Backend::Embedded(backend) => backend.is_ready(),
+        }
+    }
+
+    pub fn validate_request(&self, request: &InferenceRequest) -> Result<()> {
+        if request
+            .prompt
+            .len()
+            .saturating_add(request.chat_request_json.len())
+            .saturating_add(request.image_data.len())
+            > MAX_REQUEST_BYTES
+        {
+            bail!("Inference request exceeds the 16 MiB limit");
+        }
+        if !request.temperature.is_finite() || !(0.0..=2.0).contains(&request.temperature) {
+            bail!("temperature must be finite and between 0 and 2");
+        }
+        if request.max_tokens > MAX_OUTPUT_TOKENS {
+            bail!("max_tokens cannot exceed {MAX_OUTPUT_TOKENS}");
+        }
+        if request.stop.len() > 16 || request.stop.iter().any(|s| s.is_empty() || s.len() > 4096) {
+            bail!("stop supports up to 16 nonempty strings, each at most 4096 bytes");
+        }
+        match &self.backend {
+            Backend::OpenAi(backend) => {
+                backend.request_body(request)?;
+            }
+            #[cfg(feature = "embedded")]
+            Backend::Embedded(_) => {
+                embedded::validated_input(request)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn generate_stream(
-        engine: Arc<Mutex<Self>>,
-        raw_prompt: String,
-        _messages: Option<Vec<ChatMessage>>,
-        _tools: Option<Vec<ToolDefinition>>, // Prefixed with _ to quiet warning
-        max_tokens: usize,
-        temperature: f32,
-        _image_data: Option<Vec<u8>>,
-        stop_tokens: Option<Vec<String>>,
-    ) -> tokio::sync::mpsc::Receiver<Result<String>> {
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-
-        tokio::task::spawn_blocking(move || {
-            let guard = engine.lock().unwrap();
-            let model = guard.model.clone();
-            let backend = guard.backend.clone();
-            let _model_name = guard.model_name.clone(); // Prefixed with _
-            let n_ctx = guard.n_ctx;
-            let n_batch = guard.n_batch;
-
-            // n_batch should be large enough to process the prompt in one go
-            let ctx_params = LlamaContextParams::default()
-                .with_n_ctx(NonZeroU32::new(n_ctx))
-                .with_n_batch(n_batch)
-                .with_n_ubatch(512)
-                .with_n_seq_max(1)
-                .with_flash_attention_policy(1)
-                .with_rope_freq_base(1000000.0);
-
-            let mut ctx = match model.new_context(&backend, ctx_params) {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(anyhow!("Context error: {}", e)));
-                    return;
-                }
+        self: &Arc<Self>,
+        request: InferenceRequest,
+    ) -> mpsc::Receiver<Result<GenerationEvent>> {
+        let (tx, rx) = mpsc::channel(32);
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let result = match &engine.backend {
+                Backend::OpenAi(backend) => backend.generate(request, &tx).await,
+                #[cfg(feature = "embedded")]
+                Backend::Embedded(backend) => backend.generate(request, tx.clone()).await,
             };
-
-            let mut formatted_prompt = String::new();
-            
-            // Try to parse the raw_prompt as a list of ChatMessages (JSON)
-            if let Ok(messages) = serde_json::from_str::<Vec<ChatMessage>>(&raw_prompt) {
-                formatted_prompt = apply_chat_template(&guard.model_name, &messages);
-            } else {
-                // Fallback: If it's not JSON messages, use it as raw text
-                formatted_prompt = raw_prompt;
-            }
-
-            let tokens_list = model
-                .str_to_token(&formatted_prompt, AddBos::Always)
-                .unwrap();
-
-            // Check context window
-            if tokens_list.len() >= n_ctx as usize {
-                let _ = tx.blocking_send(Err(anyhow!("Prompt too long: {} tokens, max context {}", tokens_list.len(), n_ctx)));
-                return;
-            }
-
-            // Process prompt in batches to respect n_batch
-            let batch_size = n_batch as usize;
-            let mut batch = LlamaBatch::new(batch_size, 1);
-            let mut n_processed = 0;
-
-            while n_processed < tokens_list.len() {
-                let remaining = tokens_list.len() - n_processed;
-                let current_batch_size = remaining.min(batch_size);
-                let chunk = &tokens_list[n_processed..n_processed + current_batch_size];
-                
-                batch.clear();
-                
-                for (i, token) in chunk.iter().enumerate() {
-                    let global_idx = n_processed + i;
-                    let is_last_token_of_prompt = global_idx == tokens_list.len() - 1;
-                    
-                    // We use global_idx as the position
-                    batch.add(*token, global_idx as i32, &[0], is_last_token_of_prompt).unwrap();
-                }
-
-                if let Err(e) = ctx.decode(&mut batch) {
-                    let _ = tx.blocking_send(Err(anyhow!("Prompt decode failed at offset {}: {}", n_processed, e)));
-                    return;
-                }
-
-                n_processed += current_batch_size;
-            }
-
-            let mut n_cur = tokens_list.len() as i32;
-            let mut sampler = LlamaSampler::chain_simple([
-                LlamaSampler::temp(temperature.max(0.4)),
-                LlamaSampler::top_p(0.5, 1),
-                LlamaSampler::dist(512),
-            ]);
-
-            let mut sample_idx = batch.n_tokens() - 1;
-            let mut pending_bytes = Vec::new();
-
-            for _ in 0..max_tokens {
-                let new_token_id = sampler.sample(&ctx, sample_idx);
-
-                if new_token_id == model.token_eos() {
-                    break;
-                }
-
-                if let Ok(bytes) = model.token_to_bytes(new_token_id, Special::Tokenize) {
-                    pending_bytes.extend_from_slice(&bytes);
-
-                    // Try to decode the pending bytes
-                    // We only clear pending_bytes if we successfully decode everything
-                    // If there's an error, it might be incomplete UTF-8, so we keep waiting
-                    match String::from_utf8(pending_bytes.clone()) {
-                        Ok(text) => {
-                            pending_bytes.clear();
-                            if text.contains("<|im_end|>")
-                                || text.contains("<|im_start|>")
-                                || text.contains("<|eot_id|>")
-                                || text.contains("<end_of_turn>")
-                                || text.contains("<|endoftext|>")
-                            {
-                                break;
-                            }
-                            
-                            // Check stop tokens
-                            let mut stopped = false;
-                            if let Some(stops) = &stop_tokens {
-                                for stop in stops {
-                                    if text.contains(stop) {
-                                        stopped = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            if stopped {
-                                // Emit the token that caused the stop?
-                                // Usually we emit it so the parser sees "}"
-                                // But if it's "]" it depends.
-                                // Let's emit it and break.
-                                let _ = tx.blocking_send(Ok(text));
-                                break;
-                            }
-
-                            if tx.blocking_send(Ok(text)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_e) => {
-                            // Check if it's a valid incomplete sequence or actual garbage
-                            // from_utf8 returns FromUtf8Error which contains the valid bytes so far
-                            // but we want to stream chunks if possible.
-                            // For simplicity, we just wait for more bytes unless it gets too large
-                            if pending_bytes.len() > 16 {
-                                // If we have a lot of bytes and still can't decode, it's likely garbage.
-                                // Fallback to lossy for the whole chunk to clear it.
-                                let text = String::from_utf8_lossy(&pending_bytes).to_string();
-                                pending_bytes.clear();
-                                if tx.blocking_send(Ok(text)).is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                batch.clear();
-                batch.add(new_token_id, n_cur, &[0], true).unwrap();
-                if let Err(e) = ctx.decode(&mut batch) {
-                    let _ = tx.blocking_send(Err(anyhow!("Loop decode failed: {}", e)));
-                    break;
-                }
-
-                n_cur += 1;
-                sample_idx = 0;
+            if let Err(error) = result {
+                let _ = tx.send(Err(error)).await;
             }
         });
-
         rx
     }
 }
 
-fn apply_chat_template(model_name: &str, messages: &[ChatMessage]) -> String {
-    let name = model_name.to_lowercase();
-    let mut prompt = String::new();
-
-    // Enhanced template support for different model families
-    if name.contains("gemma") {
-        // Gemma uses a turn-based format
-        for msg in messages {
-            let role = if msg.role == "assistant" { "model" } else { &msg.role };
-            let content = extract_text_content(&msg.content);
-            prompt.push_str(&format!("<start_of_turn>{}\n{}<end_of_turn>\n", role, content));
-        }
-        prompt.push_str("<start_of_turn>model\n");
-    } else if name.contains("llama-3") || name.contains("llama 3") {
-        // Llama 3 uses special tokens
-        prompt.push_str("<|begin_of_text|>");
-        for msg in messages {
-            let content = extract_text_content(&msg.content);
-            prompt.push_str(&format!("<|start_header_id|>{}<|end_header_id|>\n\n{}<|eot_id|>", msg.role, content));
-        }
-        prompt.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
-    } else if name.contains("qwen") {
-        // Qwen models typically use ChatML format but sometimes have variations
-        if name.contains("qwen2") || name.contains("qwen-2") {
-            // Qwen2 uses ChatML
-            for msg in messages {
-                let content = extract_text_content(&msg.content);
-                prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", msg.role, content));
-            }
-            prompt.push_str("<|im_start|>assistant\n");
+impl OpenAiBackend {
+    fn authorize(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(key) = &self.api_key {
+            builder.bearer_auth(key)
         } else {
-            // Older Qwen models might use different format
-            for msg in messages {
-                let content = extract_text_content(&msg.content);
-                prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", msg.role, content));
-            }
-            prompt.push_str("<|im_start|>assistant\n");
+            builder
         }
-    } else if name.contains("phi-3") {
-        // Phi-3 uses ChatML format
-        for msg in messages {
-            let content = extract_text_content(&msg.content);
-            prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", msg.role, content));
-        }
-        prompt.push_str("<|im_start|>assistant\n");
-    } else if name.contains("mistral") || name.contains("mixtral") {
-        // Mistral models use ChatML
-        for msg in messages {
-            let content = extract_text_content(&msg.content);
-            prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", msg.role, content));
-        }
-        prompt.push_str("<|im_start|>assistant\n");
-    } else if name.contains("chatml") {
-        // Explicit ChatML format
-        for msg in messages {
-            let content = extract_text_content(&msg.content);
-            prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", msg.role, content));
-        }
-        prompt.push_str("<|im_start|>assistant\n");
-    } else {
-        // Default to ChatML as a robust default for modern models
-        for msg in messages {
-            let content = extract_text_content(&msg.content);
-            prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", msg.role, content));
-        }
-        prompt.push_str("<|im_start|>assistant\n");
     }
-    
-    // Add debug info for template selection
-    eprintln!("Applied template for model '{}': {} turns", model_name, messages.len());
-    eprintln!("Prompt starts with: {}", &prompt[..prompt.len().min(100)]);
-    
-    prompt
+
+    async fn models(&self) -> Result<Value> {
+        let response = self
+            .authorize(self.client.get(self.base_url.join("models")?))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            bail!("Backend model probe returned HTTP {}", response.status());
+        }
+        let bytes = limited_body(response, MAX_EVENT_BYTES).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn request_body(&self, request: &InferenceRequest) -> Result<Value> {
+        if !request.tools.is_empty() {
+            bail!("Send tool definitions in a native OpenAI chat request; legacy tool definitions are not supported");
+        }
+        let mut body = if request.chat_request_json.is_empty() {
+            if !request.image_data.is_empty() {
+                bail!("Send images as OpenAI messages[].content image_url parts through /v1/chat/completions");
+            }
+            let messages = match serde_json::from_str::<Value>(&request.prompt) {
+                Ok(messages) if messages.is_array() => messages,
+                _ => json!([{ "role": "user", "content": request.prompt }]),
+            };
+            let mut value = json!({"messages": messages, "stream": true, "temperature": request.temperature,
+                "max_tokens": if request.max_tokens == 0 { 2048 } else { request.max_tokens }});
+            if !request.stop.is_empty() {
+                value["stop"] = json!(request.stop);
+            }
+            value
+        } else {
+            serde_json::from_str::<Value>(&request.chat_request_json)
+                .context("Invalid chat_request_json")?
+        };
+        if !body.is_object() || !body.get("messages").is_some_and(Value::is_array) {
+            bail!("Chat request must be an object with a messages array");
+        }
+        // The public alias routes to this node; the upstream can use its own model ID.
+        body["model"] = json!(self.model);
+        Ok(body)
+    }
+
+    async fn generate(
+        &self,
+        request: InferenceRequest,
+        tx: &mpsc::Sender<Result<GenerationEvent>>,
+    ) -> Result<()> {
+        let body = self.request_body(&request)?;
+        let streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        let response = tokio::select! {
+            _ = tx.closed() => return Ok(()),
+            result = self.authorize(self.client.post(self.base_url.join("chat/completions")?)).json(&body).send() => result?,
+        };
+        if !response.status().is_success() {
+            let status = response.status();
+            let bytes = limited_body(response, MAX_EVENT_BYTES).await?;
+            return Err(BackendHttpError {
+                status: status.as_u16(),
+                message: String::from_utf8_lossy(&bytes).to_string(),
+            }
+            .into());
+        }
+        if !streaming {
+            let bytes = tokio::select! { _ = tx.closed() => return Ok(()), result = limited_body(response, MAX_BODY_BYTES) => result? };
+            let value: Value = serde_json::from_slice(&bytes)
+                .context("Backend returned invalid completion JSON")?;
+            reject_backend_error(&value)?;
+            if !value
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(|choices| {
+                    !choices.is_empty()
+                        && choices
+                            .iter()
+                            .all(|choice| choice.get("message").is_some_and(Value::is_object))
+                })
+            {
+                bail!("Backend returned an invalid chat completion: missing choices[].message");
+            }
+            let token = value
+                .pointer("/choices/0/message/content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let _ = tx
+                .send(Ok(GenerationEvent {
+                    token,
+                    chat_response_json: serde_json::to_string(&value)?,
+                    finish_reason: value
+                        .pointer("/choices/0/finish_reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                }))
+                .await;
+            return Ok(());
+        }
+        let mut stream = response.bytes_stream();
+        let mut decoder = SseDecoder::default();
+        let mut finished = false;
+        loop {
+            let next =
+                tokio::select! { _ = tx.closed() => return Ok(()), next = stream.next() => next };
+            let Some(next) = next else { break };
+            for event in decoder.push(&next?)? {
+                if event.trim().is_empty() {
+                    continue;
+                }
+                if event == "[DONE]" {
+                    if !finished {
+                        bail!("Backend sent [DONE] before a completion finish reason; response may be incomplete");
+                    }
+                    return Ok(());
+                }
+                let value: Value =
+                    serde_json::from_str(&event).context("Backend returned invalid SSE JSON")?;
+                reject_backend_error(&value)?;
+                finished |= value
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|choices| {
+                        choices
+                            .iter()
+                            .any(|c| c.get("finish_reason").is_some_and(|r| !r.is_null()))
+                    });
+                let token = value
+                    .pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if tx
+                    .send(Ok(GenerationEvent {
+                        token,
+                        chat_response_json: serde_json::to_string(&value)?,
+                        finish_reason: value
+                            .pointer("/choices/0/finish_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        if !decoder.is_empty() || !finished {
+            bail!(
+                "Backend stream ended before a completion terminator; response may be incomplete"
+            );
+        }
+        Ok(())
+    }
 }
 
-fn extract_text_content(content: &serde_json::Value) -> String {
-    if let Some(s) = content.as_str() {
-        return s.to_string();
+fn reject_backend_error(value: &Value) -> Result<()> {
+    if let Some(error) = value.get("error") {
+        bail!("Backend inference error: {error}");
     }
-    if let Some(arr) = content.as_array() {
-        let mut text = String::new();
-        for part in arr {
-             if let Some(t) = part.get("type").and_then(|v| v.as_str()) {
-                 if t == "text" {
-                     if let Some(val) = part.get("text").and_then(|v| v.as_str()) {
-                         text.push_str(val);
-                     }
-                 }
-             }
+    Ok(())
+}
+
+async fn limited_body(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            bail!(
+                "Backend response exceeds the {} MiB limit",
+                limit / 1024 / 1024
+            );
         }
-        return text;
+        bytes.extend_from_slice(&chunk);
     }
-    String::new()
+    Ok(bytes)
+}
+
+/// Decode SSE independently of HTTP packet boundaries and partial UTF-8 sequences.
+#[derive(Debug, Default)]
+struct SseDecoder {
+    pending: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl SseDecoder {
+    fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>> {
+        self.pending.extend_from_slice(bytes);
+        let mut events = Vec::new();
+        let mut consumed = 0;
+        while let Some(end) = self.pending[consumed..].iter().position(|&b| b == b'\n') {
+            let end = consumed + end;
+            let mut line = &self.pending[consumed..end];
+            if line.last() == Some(&b'\r') {
+                line = &line[..line.len() - 1];
+            }
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    self.data.pop();
+                    events.push(
+                        String::from_utf8(std::mem::take(&mut self.data))
+                            .context("Backend SSE contains invalid UTF-8")?,
+                    );
+                }
+            } else if let Some(value) = line.strip_prefix(b"data:") {
+                let value = value.strip_prefix(b" ").unwrap_or(value);
+                self.data.extend_from_slice(value);
+                self.data.push(b'\n');
+                if self.data.len() > MAX_EVENT_BYTES {
+                    bail!("Backend SSE event exceeds 4 MiB");
+                }
+            }
+            consumed = end + 1;
+        }
+        self.pending.drain(..consumed);
+        if self.pending.len().saturating_add(self.data.len()) > MAX_EVENT_BYTES {
+            bail!("Backend SSE event exceeds 4 MiB");
+        }
+        Ok(events)
+    }
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.data.is_empty()
+    }
+}
+
+#[cfg(feature = "embedded")]
+pub mod embedded;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_preserves_utf8_and_multiple_fields_across_every_packet_boundary() {
+        let input = "data: {\"text\":\"世界🌍\"}\r\n\r\n: heartbeat\r\ndata: second\r\ndata: line\r\n\r\ndata: [DONE]\n\n";
+        for boundary in 0..=input.len() {
+            let mut decoder = SseDecoder::default();
+            let mut events = decoder.push(&input.as_bytes()[..boundary]).unwrap();
+            events.extend(decoder.push(&input.as_bytes()[boundary..]).unwrap());
+            assert_eq!(
+                events,
+                vec!["{\"text\":\"世界🌍\"}", "second\nline", "[DONE]"]
+            );
+            assert!(decoder.is_empty());
+        }
+    }
+
+    #[test]
+    fn sse_rejects_unbounded_events() {
+        let mut decoder = SseDecoder::default();
+        assert!(decoder.push(&vec![b'x'; MAX_EVENT_BYTES + 1]).is_err());
+    }
+
+    async fn mock_backend(
+        payload: Value,
+        streaming: bool,
+    ) -> (Arc<InferenceEngine>, tokio::task::JoinHandle<()>) {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"upstream-model"}]})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let payload = payload.clone();
+                    async move {
+                        assert_eq!(body["model"], "upstream-model");
+                        assert_eq!(body["custom_option"], true);
+                        if streaming {
+                            let text = format!("data: {payload}\n\ndata: [DONE]\n\n");
+                            axum::response::Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(axum::body::Body::from(text))
+                                .unwrap()
+                        } else {
+                            axum::response::Response::new(axum::body::Body::from(
+                                payload.to_string(),
+                            ))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let engine = Arc::new(
+            InferenceEngine::openai(&format!("http://{addr}"), None, 1)
+                .await
+                .unwrap(),
+        );
+        (engine, task)
+    }
+
+    #[tokio::test]
+    async fn proxy_preserves_tools_reasoning_usage_and_extension_fields() {
+        for streaming in [false, true] {
+            let payload = json!({"id":"test","choices":[{"index":0,"message":{"content":null,"tool_calls":[{"id":"call","function":{"name":"lookup","arguments":"{}"}}]},"delta":{"reasoning_content":"thinking","tool_calls":[{"id":"call"}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":7}});
+            let (engine, task) = mock_backend(payload.clone(), streaming).await;
+            let permit = engine.try_acquire().unwrap();
+            assert!(engine.try_acquire().is_err());
+            let mut rx = engine.generate_stream(InferenceRequest { chat_request_json: json!({"model":"public-alias","messages":[{"role":"user","content":"hi"}],"stream":streaming,"custom_option":true}).to_string(), ..Default::default() });
+            let event = rx.recv().await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&event.chat_response_json).unwrap(),
+                payload
+            );
+            assert!(rx.recv().await.is_none());
+            drop(permit);
+            assert!(engine.try_acquire().is_ok());
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_reports_upstream_error_without_success() {
+        let (engine, task) = mock_backend(
+            json!({"error":{"message":"unsupported architecture"}}),
+            true,
+        )
+        .await;
+        let mut rx = engine.generate_stream(InferenceRequest { chat_request_json: json!({"messages":[{"role":"user","content":"hi"}],"stream":true,"custom_option":true}).to_string(), ..Default::default() });
+        assert!(rx
+            .recv()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported architecture"));
+        assert!(rx.recv().await.is_none());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn premature_done_is_an_error_after_partial_content() {
+        let (engine, task) = mock_backend(
+            json!({"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}),
+            true,
+        )
+        .await;
+        let mut rx = engine.generate_stream(InferenceRequest { chat_request_json: json!({"messages":[{"role":"user","content":"hi"}],"stream":true,"custom_option":true}).to_string(), ..Default::default() });
+        assert_eq!(rx.recv().await.unwrap().unwrap().token, "partial");
+        assert!(rx
+            .recv()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("before a completion finish reason"));
+        assert!(rx.recv().await.is_none());
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn dropped_consumer_cancels_upstream_stream() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Cancelled(Arc<AtomicBool>);
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let observed = cancelled.clone();
+        let app = Router::new().route("/v1/models", get(|| async { Json(json!({"data":[{"id":"mock"}]})) }))
+            .route("/v1/chat/completions", post(move || {
+                let observed = observed.clone();
+                async move {
+                    let stream = async_stream::stream! {
+                        let _guard = Cancelled(observed);
+                        yield Ok::<_, std::io::Error>("data: {\"choices\":[{\"delta\":{\"content\":\"first\"},\"finish_reason\":null}]}\n\n");
+                        std::future::pending::<()>().await;
+                    };
+                    axum::response::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from_stream(stream)).unwrap()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let engine = Arc::new(
+            InferenceEngine::openai(&format!("http://{address}"), None, 1)
+                .await
+                .unwrap(),
+        );
+        let mut rx = engine.generate_stream(InferenceRequest {
+            prompt: "hi".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(rx.recv().await.unwrap().unwrap().token, "first");
+        drop(rx);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !cancelled.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Dropping the consumer must cancel the upstream HTTP body");
+        task.abort();
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    #[ignore = "requires INDIGO_TEST_MODEL pointing to a local GGUF"]
+    async fn native_model_smoke_reuses_context_without_leaking_history() {
+        let model_file =
+            std::env::var("INDIGO_TEST_MODEL").expect("Set INDIGO_TEST_MODEL to a local GGUF path");
+        let gpu_layers = std::env::var("INDIGO_TEST_GPU_LAYERS")
+            .map(|value| {
+                value
+                    .parse::<u32>()
+                    .expect("INDIGO_TEST_GPU_LAYERS must be an unsigned integer")
+            })
+            .unwrap_or(0);
+        let started = std::time::Instant::now();
+        let engine = Arc::new(
+            InferenceEngine::embedded(embedded::Options {
+                model_repo: None,
+                model_file,
+                cache_dir: std::path::PathBuf::from("./models"),
+                gpu_layers,
+                n_ctx: 512,
+                n_batch: 64,
+                threads: Some(2),
+            })
+            .await
+            .unwrap(),
+        );
+        assert!(engine.ready().await);
+        let mut outputs = Vec::new();
+        for _ in 0..2 {
+            let _permit = engine.try_acquire().unwrap();
+            let request = InferenceRequest {
+                chat_request_json: json!({"messages":[{"role":"user","content":"Say hello."}],"temperature":0,"max_tokens":8}).to_string(),
+                ..Default::default()
+            };
+            engine.validate_request(&request).unwrap();
+            let mut rx = engine.generate_stream(request);
+            let mut text = String::new();
+            let mut finish_reason = String::new();
+            while let Some(event) = rx.recv().await {
+                let event = event.unwrap();
+                text.push_str(&event.token);
+                if !event.finish_reason.is_empty() {
+                    finish_reason = event.finish_reason;
+                }
+            }
+            assert!(!text.is_empty(), "Model emitted no text");
+            assert_eq!(finish_reason, "length");
+            outputs.push(text);
+        }
+        assert_eq!(
+            outputs[0], outputs[1],
+            "Greedy outputs should repeat after context reset"
+        );
+        eprintln!(
+            "Native model '{}' generated twice with {gpu_layers} requested GPU layers in {:?}: {:?}",
+            engine.model_name, started.elapsed(), outputs[0]
+        );
+    }
 }
